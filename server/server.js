@@ -171,7 +171,7 @@ async function getCachedTenantInventory(tenantId) {
     return cached.rows;
   }
   const invRes = await pool.query(
-    `SELECT p.sku, p.name, p.active_ingredient, p.presentation, p.laboratory, p.base_price,
+    `SELECT p.id, p.sku, p.name, p.active_ingredient, p.presentation, p.laboratory, p.base_price,
             COALESCE(SUM(s.quantity), 0)::int AS quantity
      FROM products p
      LEFT JOIN stocks s ON s.product_id = p.id
@@ -183,6 +183,139 @@ async function getCachedTenantInventory(tenantId) {
   );
   tenantInventoryCache.set(tenantId, { rows: invRes.rows, fetchedAt: Date.now() });
   return invRes.rows;
+}
+
+// Hub SSE en tiempo real para empujar alertas de Pago Móvil al Dashboard (dentro y fuera de la página)
+const paymentSseClients = new Map(); // tenantId -> Set<res>
+
+function addPaymentSseClient(tenantId, res) {
+  if (!paymentSseClients.has(tenantId)) paymentSseClients.set(tenantId, new Set());
+  paymentSseClients.get(tenantId).add(res);
+}
+
+function removePaymentSseClient(tenantId, res) {
+  const set = paymentSseClients.get(tenantId);
+  if (!set) return;
+  set.delete(res);
+  if (set.size === 0) paymentSseClients.delete(tenantId);
+}
+
+function broadcastPaymentEvent(tenantId, eventName, payload) {
+  const set = paymentSseClients.get(tenantId);
+  if (!set || !set.size) return;
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  set.forEach((res) => {
+    try {
+      res.write(frame);
+    } catch {
+      removePaymentSseClient(tenantId, res);
+    }
+  });
+}
+
+function sanitizePendingPayment(row) {
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    orderCode: row.order_code,
+    customerName: row.customer_name || "Cliente",
+    customerPhone: row.customer_phone || "",
+    productId: row.product_id || null,
+    productName: row.product_name,
+    sku: row.sku || "",
+    quantity: Number(row.quantity || 1),
+    amountUsd: Number(row.amount_usd || 0),
+    amountBs: Number(row.amount_bs || 0),
+    reference: row.reference,
+    originBank: row.origin_bank || "Pago Móvil",
+    receiptNote: row.receipt_note || "",
+    status: row.status,
+    stockDeducted: Boolean(row.stock_deducted),
+    validatedBy: row.validated_by || null,
+    validatedAt: row.validated_at || null,
+    createdAt: row.created_at
+  };
+}
+
+async function createPendingPaymentAlert(tenantId, opts) {
+  const bcv = await getLiveBcvRate(false);
+  const rate = Number((bcv && bcv.rate) || DEFAULT_BCV_FALLBACK);
+  const qty = Math.max(1, parseInt(opts.quantity, 10) || 1);
+  const amountUsd = Number(opts.amountUsd || 0);
+  const amountBs = Number(opts.amountBs || (amountUsd * rate).toFixed(2));
+  const id = uuidv4();
+  const orderCode = opts.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const inserted = await pool.query(
+    `INSERT INTO pending_payments
+      (id, tenant_id, order_code, customer_name, customer_phone, product_id, product_name, sku,
+       quantity, amount_usd, amount_bs, reference, origin_bank, receipt_note, status, stock_deducted, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'PENDING', false, NOW())
+     RETURNING *`,
+    [
+      id,
+      tenantId,
+      orderCode,
+      String(opts.customerName || "Cliente WhatsApp").trim(),
+      String(opts.customerPhone || "").replace(/\D/g, ""),
+      opts.productId || null,
+      String(opts.productName || "Pedido WhatsApp").trim(),
+      String(opts.sku || "").trim(),
+      qty,
+      amountUsd,
+      amountBs,
+      String(opts.reference || "").trim(),
+      String(opts.originBank || "Pago Móvil").trim(),
+      String(opts.receiptNote || "").trim()
+    ]
+  );
+
+  const payment = sanitizePendingPayment(inserted.rows[0]);
+  broadcastPaymentEvent(tenantId, "new_payment", payment);
+  return payment;
+}
+
+function detectPaymentReportInMessage(rawText, allProducts) {
+  const txt = String(rawText || "").trim();
+  const refMatch = txt.match(/(?:ref(?:erencia)?|comprobante|pago\s*m[oó]vil|transferencia|pagu[eé]|envi[eé])\D{0,16}(\d{4,12})/i);
+  if (!refMatch) return null;
+  const reference = refMatch[1];
+
+  const norm = txt
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  // Detectar producto del inventario mencionado en el mensaje
+  let matched = null;
+  for (let i = 0; i < allProducts.length; i++) {
+    const p = allProducts[i];
+    const pName = String(p.name || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+    const firstWord = pName.split(/\s+/)[0];
+    if ((pName && norm.includes(pName)) || (firstWord && firstWord.length >= 4 && norm.includes(firstWord))) {
+      matched = p;
+      break;
+    }
+    if (p.sku && norm.includes(String(p.sku).toLowerCase())) {
+      matched = p;
+      break;
+    }
+  }
+  if (!matched && allProducts.length > 0) {
+    matched = allProducts[0];
+  }
+
+  const qtyMatch = txt.match(/\b(\d{1,3})\s*(?:x|unid|unidad|unidades|caja|cajas|frasco|frascos|paquete|paquetes|de\b)/i);
+  const quantity = qtyMatch ? Math.max(1, parseInt(qtyMatch[1], 10)) : 1;
+
+  return {
+    reference,
+    quantity,
+    product: matched
+  };
 }
 
 const TRIAL_DAYS = Number(process.env.TRIAL_DAYS || 7);
@@ -589,6 +722,29 @@ async function ensureSchemaAndSeed() {
       auto_approve      BOOLEAN NOT NULL DEFAULT TRUE,
       updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS pending_payments (
+      id             TEXT PRIMARY KEY,
+      tenant_id      TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      order_code     TEXT NOT NULL,
+      customer_name  TEXT,
+      customer_phone TEXT,
+      product_id     TEXT,
+      product_name   TEXT NOT NULL,
+      sku            TEXT,
+      quantity       INTEGER NOT NULL DEFAULT 1,
+      amount_usd     NUMERIC(12,2) NOT NULL DEFAULT 0,
+      amount_bs      NUMERIC(14,2) NOT NULL DEFAULT 0,
+      reference      TEXT NOT NULL,
+      origin_bank    TEXT DEFAULT 'Pago Móvil',
+      receipt_note   TEXT,
+      status         TEXT NOT NULL DEFAULT 'PENDING',
+      stock_deducted BOOLEAN NOT NULL DEFAULT FALSE,
+      validated_by   TEXT,
+      validated_at   TIMESTAMPTZ,
+      created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_payments_tenant_status ON pending_payments(tenant_id, status, created_at DESC);
   `);
 
   const existingAdmin = await pool.query(
@@ -816,6 +972,33 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
 
   // 3) Leer inventario desde caché RAM (30s) para soportar 1.000+ usuarios simultáneos sin saturar Neon
   const allProducts = await getCachedTenantInventory(tenantId);
+
+  // 3.5) Si el cliente reporta una referencia de Pago Móvil, crear alerta en vivo en el Dashboard para liberar stock
+  const detectedPayment = detectPaymentReportInMessage(message, allProducts);
+  if (detectedPayment && detectedPayment.reference) {
+    const phoneMatch = String(message).match(/\((\d{10,15})\)/);
+    const nameMatch = String(message).match(/^([^(:]{2,40})\s*\(\d{10,15}\):/);
+    const prod = detectedPayment.product;
+    const unitPrice = prod ? Number(prod.base_price || 0) : 0;
+    const createdAlert = await createPendingPaymentAlert(tenantId, {
+      customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
+      customerPhone: phoneMatch ? phoneMatch[1] : "",
+      productId: prod ? prod.id : null,
+      productName: prod ? prod.name : "Pedido por confirmar",
+      sku: prod ? prod.sku : "",
+      quantity: detectedPayment.quantity,
+      amountUsd: Number((unitPrice * detectedPayment.quantity).toFixed(2)),
+      reference: detectedPayment.reference,
+      originBank: "Pago Móvil",
+      receiptNote: String(message).slice(0, 220)
+    });
+    recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
+    return {
+      reply: `¡Gracias! Recibimos tu referencia *#${createdAlert.reference}* (Pedido *${createdAlert.orderCode}* · ${createdAlert.quantity}x ${createdAlert.productName}). Enviamos una alerta inmediata a caja para validar tu pago y liberar tu stock en instantes.`,
+      source: "Alerta Pago Móvil -> Dashboard",
+      pendingPayment: createdAlert
+    };
+  }
 
   // 4) Motor IA resiliente (Plan A: OpenRouter <-> Plan B: Google Gemini <-> Plan C: Catálogo instantáneo)
   const aiOut = await generateResilientAiReply(clientRow, allProducts, message);
@@ -1308,6 +1491,271 @@ app.post("/api/payments/confirm", requireAuth, async (req, res) => {
     return res.status(500).json({ success: false, error: err.message });
   } finally {
     db.release();
+  }
+});
+
+// ============================================================================
+// 2.5 ALERTAS DE PAGO EN TIEMPO REAL (VALIDACIÓN MANUAL -> LIBERAR STOCK)
+// ============================================================================
+app.get("/api/payments/alerts/stream", async (req, res) => {
+  if (!pool || !dbReady) return res.status(503).end();
+  const token = String(req.query.token || "").trim();
+  if (!token) return res.status(401).end();
+
+  let tenantId = null;
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    const result = await pool.query(
+      `SELECT tenant_id, is_active FROM web_clients WHERE id = $1 OR tenant_id = $2 LIMIT 1`,
+      [payload.clientId || "", payload.sub || ""]
+    );
+    if (!result.rows.length || result.rows[0].is_active === false) return res.status(401).end();
+    tenantId = result.rows[0].tenant_id;
+  } catch {
+    return res.status(401).end();
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+  addPaymentSseClient(tenantId, res);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, tenantId })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: ping\n\n`);
+    } catch {
+      clearInterval(keepAlive);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    removePaymentSseClient(tenantId, res);
+  });
+});
+
+app.get("/api/payments/pending", requireAuth, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT * FROM pending_payments
+       WHERE tenant_id = $1
+       ORDER BY (CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END), created_at DESC
+       LIMIT 40`,
+      [req.client.tenant_id]
+    );
+    const items = result.rows.map(sanitizePendingPayment);
+    const pendingCount = items.filter((p) => p.status === "PENDING").length;
+    res.json({ success: true, pendingCount, items });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/payments/pending", requireAuth, requireActiveSubscription, async (req, res) => {
+  try {
+    const {
+      customerName = "Cliente Pago Móvil",
+      customerPhone = "",
+      productId = null,
+      productName,
+      sku = "",
+      quantity = 1,
+      amountUsd,
+      reference,
+      originBank = "Pago Móvil",
+      receiptNote = ""
+    } = req.body || {};
+
+    if (!reference || String(reference).trim().length < 4) {
+      return res.status(400).json({ success: false, error: "Indica un número de referencia válido (mínimo 4 dígitos)." });
+    }
+
+    let resolvedProd = null;
+    if (productId) {
+      const pRes = await pool.query(
+        `SELECT id, sku, name, base_price FROM products WHERE id = $1 AND tenant_id = $2 LIMIT 1`,
+        [productId, req.client.tenant_id]
+      );
+      if (pRes.rows.length) resolvedProd = pRes.rows[0];
+    } else if (!productName) {
+      const firstProd = await pool.query(
+        `SELECT id, sku, name, base_price FROM products WHERE tenant_id = $1 AND is_active = true ORDER BY updated_at DESC LIMIT 1`,
+        [req.client.tenant_id]
+      );
+      if (firstProd.rows.length) resolvedProd = firstProd.rows[0];
+    }
+
+    const qty = Math.max(1, parseInt(quantity, 10) || 1);
+    const finalName = productName || (resolvedProd ? resolvedProd.name : "Pedido por validar");
+    const finalSku = sku || (resolvedProd ? resolvedProd.sku : "");
+    const finalPriceUsd =
+      Number(amountUsd) > 0
+        ? Number(amountUsd)
+        : resolvedProd
+          ? Number((Number(resolvedProd.base_price) * qty).toFixed(2))
+          : 15.0;
+
+    const payment = await createPendingPaymentAlert(req.client.tenant_id, {
+      customerName,
+      customerPhone,
+      productId: resolvedProd ? resolvedProd.id : productId,
+      productName: finalName,
+      sku: finalSku,
+      quantity: qty,
+      amountUsd: finalPriceUsd,
+      reference,
+      originBank,
+      receiptNote
+    });
+
+    recordUsage(req.client.tenant_id, "API_CALL", "/api/payments/pending", 0, 0);
+    res.status(201).json({ success: true, payment });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscription, async (req, res) => {
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const payRes = await db.query(
+      `SELECT * FROM pending_payments WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+      [req.params.id, req.client.tenant_id]
+    );
+    if (!payRes.rows.length) {
+      await db.query("ROLLBACK");
+      return res.status(404).json({ success: false, error: "Alerta de pago no encontrada." });
+    }
+    const row = payRes.rows[0];
+    if (row.status !== "PENDING") {
+      await db.query("ROLLBACK");
+      return res.status(409).json({ success: false, error: `Este pago ya fue marcado como ${row.status}.` });
+    }
+
+    let stockDeducted = false;
+    let remainingStock = null;
+
+    // Localizar producto por product_id, SKU o nombre y descontar del stock oficial
+    let targetProductId = row.product_id;
+    if (!targetProductId && row.sku) {
+      const bySku = await db.query(
+        `SELECT id FROM products WHERE tenant_id = $1 AND sku = $2 AND is_active = true LIMIT 1`,
+        [req.client.tenant_id, row.sku]
+      );
+      if (bySku.rows.length) targetProductId = bySku.rows[0].id;
+    }
+    if (!targetProductId && row.product_name) {
+      const byName = await db.query(
+        `SELECT id FROM products WHERE tenant_id = $1 AND LOWER(name) = LOWER($2) AND is_active = true LIMIT 1`,
+        [req.client.tenant_id, row.product_name]
+      );
+      if (byName.rows.length) targetProductId = byName.rows[0].id;
+    }
+
+    if (targetProductId) {
+      const stockRes = await db.query(
+        `SELECT id, quantity FROM stocks WHERE product_id = $1 ORDER BY quantity DESC LIMIT 1 FOR UPDATE`,
+        [targetProductId]
+      );
+      if (stockRes.rows.length) {
+        const currentQty = Number(stockRes.rows[0].quantity || 0);
+        const deductQty = Math.max(1, Number(row.quantity || 1));
+        const nextQty = Math.max(0, currentQty - deductQty);
+        await db.query(`UPDATE stocks SET quantity = $1, updated_at = NOW() WHERE id = $2`, [
+          nextQty,
+          stockRes.rows[0].id
+        ]);
+        stockDeducted = true;
+        remainingStock = nextQty;
+      }
+    }
+
+    const updated = await db.query(
+      `UPDATE pending_payments
+       SET status = 'APPROVED', stock_deducted = $1, validated_by = $2, validated_at = NOW()
+       WHERE id = $3 RETURNING *`,
+      [stockDeducted, req.client.email, row.id]
+    );
+
+    await db
+      .query(
+        `INSERT INTO operation_logs (id, tenant_id, operation, description, metadata, created_at)
+         VALUES ($1, $2, 'PAYMENT_APPROVED_STOCK_DEDUCTED', $3, $4::jsonb, NOW())`,
+        [
+          uuidv4(),
+          req.client.tenant_id,
+          `Pago Ref #${row.reference} aprobado (${row.quantity}x ${row.product_name})${stockDeducted ? ` · Stock restante: ${remainingStock}` : ""}`,
+          JSON.stringify({ orderCode: row.order_code, reference: row.reference, stockDeducted, remainingStock })
+        ]
+      )
+      .catch(() => {});
+
+    await db.query("COMMIT");
+    invalidateTenantInventoryCache(req.client.tenant_id);
+
+    const payment = sanitizePendingPayment(updated.rows[0]);
+    broadcastPaymentEvent(req.client.tenant_id, "payment_updated", payment);
+
+    // Si hay teléfono del cliente y WhatsApp Bot está conectado, confirmar liberación del pedido
+    let whatsappNotified = false;
+    if (payment.customerPhone) {
+      whatsappNotified = await whatsappBot.sendTextMessage(
+        payment.customerPhone,
+        `¡Pago verificado! Ref *#${payment.reference}* (Pedido *${payment.orderCode}*). Tu pedido de *${payment.quantity}x ${payment.productName}* ha sido liberado y confirmado. ¡Gracias por comprar en ${req.client.business_name}!`
+      );
+    }
+
+    res.json({
+      success: true,
+      payment,
+      stockDeducted,
+      remainingStock,
+      whatsappNotified,
+      message: stockDeducted
+        ? `Pago #${payment.reference} aprobado y descontado del stock oficial (quedan ${remainingStock} unid.).`
+        : `Pago #${payment.reference} aprobado correctamente.`
+    });
+  } catch (err) {
+    await db.query("ROLLBACK").catch(() => {});
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
+    db.release();
+  }
+});
+
+app.post("/api/payments/pending/:id/reject", requireAuth, requireActiveSubscription, async (req, res) => {
+  try {
+    const reason = String((req.body && req.body.reason) || "Referencia no encontrada en banco").trim();
+    const updated = await pool.query(
+      `UPDATE pending_payments
+       SET status = 'REJECTED', validated_by = $1, validated_at = NOW(), receipt_note = COALESCE(NULLIF($2, ''), receipt_note)
+       WHERE id = $3 AND tenant_id = $4 AND status = 'PENDING'
+       RETURNING *`,
+      [req.client.email, reason, req.params.id, req.client.tenant_id]
+    );
+    if (!updated.rows.length) {
+      return res.status(404).json({ success: false, error: "Pago pendiente no encontrado o ya procesado." });
+    }
+    const payment = sanitizePendingPayment(updated.rows[0]);
+    broadcastPaymentEvent(req.client.tenant_id, "payment_updated", payment);
+
+    if (payment.customerPhone) {
+      whatsappBot
+        .sendTextMessage(
+          payment.customerPhone,
+          `Hola, no pudimos confirmar el Pago Móvil Ref *#${payment.reference}* para el pedido *${payment.orderCode}*. Por favor verifica los dígitos de tu comprobante y envíanoslo nuevamente.`
+        )
+        .catch(() => {});
+    }
+
+    res.json({ success: true, payment, message: `Pago #${payment.reference} rechazado. El stock no fue modificado.` });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

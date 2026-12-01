@@ -259,6 +259,21 @@ class StandaloneWhatsAppBot {
     return { phone: cleanPhone, pairingCode: code };
   }
 
+  async sendTextMessage(phoneRaw, text) {
+    const cleanPhone = String(phoneRaw || "").replace(/\D/g, "");
+    if (!cleanPhone || !text || !this.sock || this.status !== "READY") {
+      return false;
+    }
+    try {
+      const jid = cleanPhone.includes("@") ? cleanPhone : `${cleanPhone}@s.whatsapp.net`;
+      await this.sock.sendMessage(jid, { text: String(text) });
+      return true;
+    } catch (err) {
+      console.warn("[WhatsAppBot] No se pudo enviar notificación a cliente:", err.message);
+      return false;
+    }
+  }
+
   async restart() {
     this.closeSocket();
     this.status = "DISCONNECTED";

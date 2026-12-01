@@ -16,6 +16,9 @@
   <div id="siteHeader"></div>
 
   <main class="dash-main">
+    <!-- ALERTAS FLOTANTES EN PANTALLA (DENTRO DE LA PÁGINA) -->
+    <div class="payment-alert-stack" id="paymentAlertStack" aria-live="assertive"></div>
+
     <!-- CABECERA DEL DASHBOARD + INTERRUPTOR PRINCIPAL DEL BOT -->
     <section class="dash-header">
       <div class="container dash-header__inner">
@@ -97,6 +100,56 @@
             <span>Tu API Key Activa</span>
             <strong class="kpi-key-short" id="kpiApiKeyPreview">sk_live_...</strong>
             <button type="button" class="link-inline" id="dashCopyApiKeyBtn">Copiar X-API-Key</button>
+          </div>
+        </div>
+
+        <!-- FILA 1.5: CENTRO DE ALERTAS DE PAGO EN VIVO (VALIDAR Y DESCONTAR STOCK) -->
+        <div class="dash-card payment-queue-card" id="paymentAlertsSection" style="margin-bottom:24px;">
+          <div class="dash-card__head">
+            <div>
+              <span class="card-kicker">Validación de Pagos en Tiempo Real · Liberación de Stock</span>
+              <h2>
+                Alertas de Pago por Validar
+                <span class="dash-pill dash-pill--pay-light" id="pendingPayCountBadge" style="margin-left:8px;">0 pendientes</span>
+              </h2>
+            </div>
+            <div class="quota-card__actions">
+              <button type="button" class="btn btn--primary btn--xs" id="enableOsNotifyBtn">
+                Activar Alertas Fuera de la Página
+              </button>
+              <button type="button" class="btn btn--secondary btn--xs" id="toggleAlertSoundBtn">
+                Sonido: ON
+              </button>
+              <button type="button" class="btn btn--secondary btn--xs" id="toggleManualPayFormBtn">
+                + Registrar / Simular Pago
+              </button>
+            </div>
+          </div>
+
+          <p class="payment-queue-hint">
+            Mientras se activa la API bancaria automática, cada vez que un cliente reporte un Pago Móvil recibirás una <strong>alerta en pantalla y una notificación del sistema fuera del navegador</strong>. Al aprobar, el sistema descuenta automáticamente las unidades del stock oficial y avisa al cliente.
+          </p>
+
+          <!-- Formulario rápido para registrar pago recibido o probar la alerta en vivo -->
+          <form id="manualPendingPayForm" class="payment-quick-form" hidden>
+            <div class="inv-quick-grid">
+              <input type="text" id="mpCustomerName" placeholder="Nombre del cliente (ej. María Pérez)" required />
+              <input type="tel" id="mpCustomerPhone" placeholder="WhatsApp cliente (ej. 584141234567)" />
+              <select id="mpProductSelect">
+                <option value="">Selecciona producto del inventario...</option>
+              </select>
+              <input type="number" id="mpQuantity" min="1" value="1" placeholder="Cantidad *" required />
+              <input type="text" id="mpReference" placeholder="Referencia Pago Móvil (ej. 849201) *" minlength="4" required />
+              <input type="text" id="mpOriginBank" placeholder="Banco (ej. Mercantil / BDV)" value="Mercantil (0105)" />
+            </div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
+              <button type="submit" class="btn btn--primary btn--sm">Lanzar Alerta de Pago en Vivo</button>
+              <button type="button" class="btn btn--secondary btn--sm" id="quickSimPayBtn">Simular pago instantáneo (Prueba)</button>
+            </div>
+          </form>
+
+          <div class="payment-queue-list" id="pendingPaymentsList">
+            <p class="payment-queue-empty">Sin pagos pendientes por validar en este momento. Cuando un cliente envíe una referencia al bot aparecerá aquí con alerta sonora y notificación.</p>
           </div>
         </div>
 

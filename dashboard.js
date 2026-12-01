@@ -424,6 +424,21 @@
       const totalUnits = inventoryItems.reduce((acc, i) => acc + (Number(i.quantity) || 0), 0);
       document.getElementById("kpiInvUnits").textContent = String(totalUnits);
 
+      // Poblar selector de productos en el formulario rápido de pagos pendientes
+      const mpSelect = document.getElementById("mpProductSelect");
+      if (mpSelect) {
+        const prev = mpSelect.value;
+        mpSelect.innerHTML =
+          `<option value="">Selecciona producto del inventario...</option>` +
+          inventoryItems
+            .map(
+              (item) =>
+                `<option value="${esc(item.id)}" data-price="${Number(item.price)}">${esc(item.name)} — $${Number(item.price).toFixed(2)} (Stock: ${item.quantity})</option>`
+            )
+            .join("");
+        if (prev) mpSelect.value = prev;
+      }
+
       if (!filtered.length) {
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:26px;color:#6e6e73;">Aún no tienes productos cargados. Sube un CSV/JSON o agrega tu primer producto arriba.</td></tr>`;
         return;
@@ -828,9 +843,394 @@
       });
     }
 
+    // ========================================================================
+    // ALERTAS DE PAGO EN VIVO (DENTRO Y FUERA DE LA PÁGINA) + DESCUENTO STOCK
+    // ========================================================================
+    let pendingPayments = [];
+    let alertSoundEnabled = localStorage.getItem("sinkroo_alert_sound_v1") !== "0";
+    let swRegistration = null;
+    const seenPaymentIds = new Set();
+    const basePageTitle = document.title;
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("sw-alerts.js")
+        .then((reg) => {
+          swRegistration = reg;
+        })
+        .catch(() => {});
+    }
+
+    function playPaymentChime() {
+      if (!alertSoundEnabled) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        const notes = [880, 1174.66]; // A5 -> D6 timbre agradable de caja
+        notes.forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + i * 0.12);
+          gain.gain.setValueAtTime(0.001, now + i * 0.12);
+          gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.12 + 0.35);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + i * 0.12);
+          osc.stop(now + i * 0.12 + 0.38);
+        });
+      } catch {
+        // silencioso si el navegador bloquea audio sin gesto previo
+      }
+    }
+
+    function updateOsNotifyButton() {
+      const btn = document.getElementById("enableOsNotifyBtn");
+      if (!btn) return;
+      if (!("Notification" in window)) {
+        btn.textContent = "Notificaciones no soportadas";
+        btn.disabled = true;
+        return;
+      }
+      if (Notification.permission === "granted") {
+        btn.textContent = "Alertas del Sistema: ACTIVAS ✓";
+        btn.classList.remove("btn--primary");
+        btn.classList.add("btn--secondary");
+      } else if (Notification.permission === "denied") {
+        btn.textContent = "Permiso bloqueado en navegador";
+      } else {
+        btn.textContent = "Activar Alertas Fuera de la Página";
+      }
+    }
+
+    function updateSoundButton() {
+      const btn = document.getElementById("toggleAlertSoundBtn");
+      if (btn) btn.textContent = alertSoundEnabled ? "Sonido: ON" : "Sonido: OFF";
+    }
+
+    function showOsPaymentNotification(payment) {
+      if (!("Notification" in window) || Notification.permission !== "granted") return;
+      const bsTxt = Number(payment.amountBs || 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const title = `SINKR∞ · Pago por Validar (#${payment.reference})`;
+      const options = {
+        body: `${payment.customerName} — ${payment.quantity}x ${payment.productName} · $${Number(payment.amountUsd).toFixed(2)} (Bs. ${bsTxt}). Haz clic para aprobar y descontar stock.`,
+        icon: "assets/sinkroo-icon.svg",
+        badge: "assets/sinkroo-icon.svg",
+        tag: `sinkroo-pay-${payment.id}`,
+        requireInteraction: true,
+        data: { url: "/dashboard.html#paymentAlertsSection", paymentId: payment.id }
+      };
+      if (swRegistration && typeof swRegistration.showNotification === "function") {
+        swRegistration.showNotification(title, options).catch(() => {
+          try {
+            const n = new Notification(title, options);
+            n.onclick = () => {
+              window.focus();
+              n.close();
+            };
+          } catch {}
+        });
+      } else {
+        try {
+          const n = new Notification(title, options);
+          n.onclick = () => {
+            window.focus();
+            n.close();
+          };
+        } catch {}
+      }
+    }
+
+    function showInAppPaymentPopup(payment) {
+      const stack = document.getElementById("paymentAlertStack");
+      if (!stack) return;
+      const existing = stack.querySelector(`[data-popup-pay="${payment.id}"]`);
+      if (existing) return;
+
+      const bsTxt = Number(payment.amountBs || 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const card = document.createElement("div");
+      card.className = "payment-alert-popup";
+      card.setAttribute("data-popup-pay", payment.id);
+      card.innerHTML = `
+        <div class="payment-alert-popup__head">
+          <span class="payment-alert-popup__tag"><i class="alert-pulse-dot"></i> NUEVO PAGO POR VALIDAR</span>
+          <button type="button" class="payment-alert-popup__close" data-dismiss-popup="${esc(payment.id)}" aria-label="Minimizar">×</button>
+        </div>
+        <div class="payment-alert-popup__body">
+          <strong>Ref #${esc(payment.reference)} · $${Number(payment.amountUsd).toFixed(2)} USD</strong>
+          <span>≈ Bs. ${esc(bsTxt)} · ${esc(payment.originBank)}</span>
+          <p>${esc(payment.customerName)} — <strong>${payment.quantity}x ${esc(payment.productName)}</strong></p>
+        </div>
+        <div class="payment-alert-popup__actions">
+          <button type="button" class="btn btn--primary btn--xs" data-approve-pay="${esc(payment.id)}">✓ Aprobar y Descontar Stock</button>
+          <button type="button" class="btn btn--ghost-dark btn--xs" data-reject-pay="${esc(payment.id)}">✕ Rechazar</button>
+        </div>
+      `;
+      stack.prepend(card);
+    }
+
+    function removeInAppPopup(paymentId) {
+      const el = document.querySelector(`[data-popup-pay="${paymentId}"]`);
+      if (el) el.remove();
+    }
+
+    function renderPendingPaymentsList() {
+      const list = document.getElementById("pendingPaymentsList");
+      const badge = document.getElementById("pendingPayCountBadge");
+      const pendingOnly = pendingPayments.filter((p) => p.status === "PENDING");
+
+      if (badge) {
+        badge.textContent = `${pendingOnly.length} pendiente${pendingOnly.length === 1 ? "" : "s"}`;
+        badge.style.background = pendingOnly.length > 0 ? "rgba(245, 158, 11, 0.2)" : "";
+        badge.style.color = pendingOnly.length > 0 ? "#b45309" : "";
+      }
+      document.title = pendingOnly.length > 0 ? `(${pendingOnly.length}) Pago por Validar — SINKR∞` : basePageTitle;
+
+      if (!list) return;
+      if (!pendingPayments.length) {
+        list.innerHTML = `<p class="payment-queue-empty">Sin pagos pendientes por validar en este momento. Cuando un cliente envíe una referencia al bot aparecerá aquí con alerta sonora y notificación.</p>`;
+        return;
+      }
+
+      list.innerHTML = pendingPayments
+        .slice(0, 15)
+        .map((p) => {
+          const bsTxt = Number(p.amountBs || 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          const isPending = p.status === "PENDING";
+          const statusBadge =
+            p.status === "APPROVED"
+              ? `<span class="status-pill status-pill--active">${p.stockDeducted ? "Aprobado · Stock Descontado" : "Aprobado"}</span>`
+              : p.status === "REJECTED"
+                ? `<span class="status-pill status-pill--revoked">Rechazado</span>`
+                : `<span class="dash-pill" style="background:rgba(245,158,11,0.18);color:#b45309;">PENDIENTE</span>`;
+
+          return `
+            <div class="payment-row ${isPending ? "payment-row--pending" : ""}">
+              <div class="payment-row__info">
+                <div class="payment-row__top">
+                  <strong>${esc(p.orderCode)} · Ref #${esc(p.reference)}</strong>
+                  ${statusBadge}
+                </div>
+                <div class="payment-row__meta">
+                  <span><strong>${p.quantity}x ${esc(p.productName)}</strong>${p.sku ? ` (SKU: ${esc(p.sku)})` : ""}</span>
+                  <span>Cliente: ${esc(p.customerName)}${p.customerPhone ? ` (${esc(p.customerPhone)})` : ""}</span>
+                  <span>Monto: <strong>$${Number(p.amountUsd).toFixed(2)} USD</strong> (Bs. ${esc(bsTxt)}) · ${esc(p.originBank)}</span>
+                </div>
+              </div>
+              <div class="payment-row__actions">
+                ${
+                  isPending
+                    ? `<button type="button" class="btn btn--primary btn--xs" data-approve-pay="${esc(p.id)}">✓ Aprobar y Descontar Stock</button>
+                       <button type="button" class="btn btn--ghost-dark btn--xs" data-reject-pay="${esc(p.id)}">✕ Rechazar</button>`
+                    : `<small style="color:#6e6e73;">${p.validatedAt ? new Date(p.validatedAt).toLocaleString("es-VE") : ""}</small>`
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    function notifyIncomingPayment(payment) {
+      if (!payment || !payment.id || payment.status !== "PENDING") return;
+      if (seenPaymentIds.has(payment.id)) return;
+      seenPaymentIds.add(payment.id);
+      playPaymentChime();
+      showInAppPaymentPopup(payment);
+      showOsPaymentNotification(payment);
+    }
+
+    async function loadPendingPayments(isInitialLoad) {
+      try {
+        const res = await apiRequest("/api/payments/pending");
+        const items = res.items || [];
+        pendingPayments = items;
+        items.forEach((p) => {
+          if (isInitialLoad) {
+            seenPaymentIds.add(p.id);
+            if (p.status === "PENDING") showInAppPaymentPopup(p);
+          } else if (p.status === "PENDING") {
+            notifyIncomingPayment(p);
+          }
+        });
+        renderPendingPaymentsList();
+      } catch {
+        // silencioso
+      }
+    }
+
+    async function handlePaymentDecision(paymentId, action) {
+      try {
+        const res = await apiRequest(`/api/payments/pending/${encodeURIComponent(paymentId)}/${action}`, {
+          method: "POST",
+          body: JSON.stringify({})
+        });
+        removeInAppPopup(paymentId);
+        toast(res.message || (action === "approve" ? "Pago aprobado y stock descontado" : "Pago rechazado"));
+        await Promise.all([loadPendingPayments(true), loadInventory()]);
+      } catch (err) {
+        toast("Error validando pago: " + err.message);
+      }
+    }
+
+    function connectPaymentAlertsStream() {
+      const token = getToken();
+      if (!token || typeof EventSource === "undefined") return;
+      const streamUrl = `${getApiOrigin().replace(/\/+$/, "")}/api/payments/alerts/stream?token=${encodeURIComponent(token)}`;
+      const es = new EventSource(streamUrl);
+      es.addEventListener("new_payment", (ev) => {
+        try {
+          const payment = JSON.parse(ev.data);
+          pendingPayments = [payment].concat(pendingPayments.filter((p) => p.id !== payment.id));
+          renderPendingPaymentsList();
+          notifyIncomingPayment(payment);
+        } catch {}
+      });
+      es.addEventListener("payment_updated", (ev) => {
+        try {
+          const updated = JSON.parse(ev.data);
+          pendingPayments = pendingPayments.map((p) => (p.id === updated.id ? updated : p));
+          if (updated.status !== "PENDING") removeInAppPopup(updated.id);
+          renderPendingPaymentsList();
+          loadInventory().catch(() => {});
+        } catch {}
+      });
+    }
+
+    const osNotifyBtn = document.getElementById("enableOsNotifyBtn");
+    if (osNotifyBtn) {
+      osNotifyBtn.addEventListener("click", async () => {
+        if (!("Notification" in window)) return;
+        const perm = await Notification.requestPermission();
+        updateOsNotifyButton();
+        if (perm === "granted") {
+          playPaymentChime();
+          toast("Alertas fuera de la página activadas correctamente");
+          try {
+            new Notification("SINKR∞ · Alertas Activadas", {
+              body: "Recibirás una alerta aquí cada vez que entre un Pago Móvil por validar.",
+              icon: "assets/sinkroo-icon.svg"
+            });
+          } catch {}
+        } else {
+          toast("Debes permitir notificaciones en tu navegador para recibir alertas fuera de la página.");
+        }
+      });
+    }
+
+    const soundBtn = document.getElementById("toggleAlertSoundBtn");
+    if (soundBtn) {
+      soundBtn.addEventListener("click", () => {
+        alertSoundEnabled = !alertSoundEnabled;
+        localStorage.setItem("sinkroo_alert_sound_v1", alertSoundEnabled ? "1" : "0");
+        updateSoundButton();
+        if (alertSoundEnabled) playPaymentChime();
+      });
+    }
+
+    const toggleFormBtn = document.getElementById("toggleManualPayFormBtn");
+    const manualPayForm = document.getElementById("manualPendingPayForm");
+    if (toggleFormBtn && manualPayForm) {
+      toggleFormBtn.addEventListener("click", () => {
+        manualPayForm.hidden = !manualPayForm.hidden;
+      });
+    }
+
+    if (manualPayForm) {
+      manualPayForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const sel = document.getElementById("mpProductSelect");
+        const prodId = sel ? sel.value : "";
+        const selectedOpt = sel && sel.options[sel.selectedIndex];
+        const qty = Math.max(1, parseInt(document.getElementById("mpQuantity").value, 10) || 1);
+        const unitPrice = selectedOpt ? Number(selectedOpt.getAttribute("data-price") || 0) : 0;
+        try {
+          const res = await apiRequest("/api/payments/pending", {
+            method: "POST",
+            body: JSON.stringify({
+              customerName: document.getElementById("mpCustomerName").value.trim(),
+              customerPhone: document.getElementById("mpCustomerPhone").value.trim(),
+              productId: prodId || null,
+              quantity: qty,
+              amountUsd: unitPrice > 0 ? Number((unitPrice * qty).toFixed(2)) : 15,
+              reference: document.getElementById("mpReference").value.trim(),
+              originBank: document.getElementById("mpOriginBank").value.trim() || "Pago Móvil"
+            })
+          });
+          manualPayForm.reset();
+          manualPayForm.hidden = true;
+          if (res.payment) {
+            pendingPayments = [res.payment].concat(pendingPayments.filter((p) => p.id !== res.payment.id));
+            renderPendingPaymentsList();
+            notifyIncomingPayment(res.payment);
+          }
+        } catch (err) {
+          toast("Error registrando pago: " + err.message);
+        }
+      });
+    }
+
+    const quickSimBtn = document.getElementById("quickSimPayBtn");
+    if (quickSimBtn) {
+      quickSimBtn.addEventListener("click", async () => {
+        const sampleProd = inventoryItems[0] || null;
+        const ref = String(Math.floor(100000 + Math.random() * 899999));
+        try {
+          const res = await apiRequest("/api/payments/pending", {
+            method: "POST",
+            body: JSON.stringify({
+              customerName: "Cliente Demo WhatsApp",
+              customerPhone: "",
+              productId: sampleProd ? sampleProd.id : null,
+              productName: sampleProd ? sampleProd.name : "Producto de Prueba",
+              sku: sampleProd ? sampleProd.sku : "",
+              quantity: 1,
+              amountUsd: sampleProd ? Number(sampleProd.price) : 12.5,
+              reference: ref,
+              originBank: "Mercantil (0105)"
+            })
+          });
+          if (res.payment) {
+            pendingPayments = [res.payment].concat(pendingPayments.filter((p) => p.id !== res.payment.id));
+            renderPendingPaymentsList();
+            notifyIncomingPayment(res.payment);
+          }
+        } catch (err) {
+          toast("Error simulando alerta: " + err.message);
+        }
+      });
+    }
+
+    document.addEventListener("click", (e) => {
+      const approveBtn = e.target.closest("[data-approve-pay]");
+      if (approveBtn) {
+        approveBtn.disabled = true;
+        handlePaymentDecision(approveBtn.dataset.approvePay, "approve");
+        return;
+      }
+      const rejectBtn = e.target.closest("[data-reject-pay]");
+      if (rejectBtn) {
+        rejectBtn.disabled = true;
+        handlePaymentDecision(rejectBtn.dataset.rejectPay, "reject");
+        return;
+      }
+      const dismissBtn = e.target.closest("[data-dismiss-popup]");
+      if (dismissBtn) {
+        removeInAppPopup(dismissBtn.dataset.dismissPopup);
+      }
+    });
+
+    updateOsNotifyButton();
+    updateSoundButton();
+    connectPaymentAlertsStream();
+    setInterval(() => loadPendingPayments(false), 15000);
+
     // Carga inicial paralela
-    appendTestMsg("Hola. Aquí puedes probar cómo responde tu Bot usando exactamente el inventario que subas a Neon PostgreSQL.", "bot", "Simulador Real");
-    Promise.all([loadProfile(), loadInventory(), loadBotLiveStatus(true), loadBankConfig()]).catch((err) => {
+    appendTestMsg("Hola. Aquí puedes probar cómo responde tu Bot usando exactamente el inventario que subas a Neon PostgreSQL. Si escribes 'Ya pagué ref 849201', verás la alerta en pantalla al instante.", "bot", "Simulador Real");
+    Promise.all([loadProfile(), loadInventory(), loadBotLiveStatus(true), loadBankConfig(), loadPendingPayments(true)]).catch((err) => {
       toast("Error cargando Dashboard: " + err.message);
     });
   }
