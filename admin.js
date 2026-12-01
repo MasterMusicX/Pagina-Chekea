@@ -274,16 +274,29 @@
             ${
               u.role === "SUPERADMIN"
                 ? '<span class="dash-pill dash-pill--admin-access">Sin Plan · Acceso Total</span>'
-                : `<select class="inline-select" data-adm-plan="${esc(u.id)}">
-                    <option value="ESTANDAR"${u.planTier === "ESTANDAR" ? " selected" : ""}>Estándar</option>
-                    <option value="PRO"${u.planTier === "PRO" ? " selected" : ""}>Pro</option>
-                    <option value="GOLD"${u.planTier === "GOLD" ? " selected" : ""}>Gold</option>
-                  </select>`
+                : `<div style="display:flex;flex-direction:column;gap:6px;">
+                    <select class="inline-select" data-adm-plan="${esc(u.id)}">
+                      <option value="ESTANDAR"${u.planTier === "ESTANDAR" ? " selected" : ""}>Estándar</option>
+                      <option value="PRO"${u.planTier === "PRO" ? " selected" : ""}>Pro</option>
+                      <option value="GOLD"${u.planTier === "GOLD" ? " selected" : ""}>Gold</option>
+                    </select>
+                    <select class="inline-select" data-adm-limit="${esc(u.id)}">
+                      <option value="500"${Number(u.messageLimit) === 500 ? " selected" : ""}>500 msgs/mes</option>
+                      <option value="1500"${Number(u.messageLimit) === 1500 ? " selected" : ""}>1.500 msgs/mes</option>
+                      <option value="15000"${Number(u.messageLimit) === 15000 ? " selected" : ""}>15.000 msgs/mes</option>
+                    </select>
+                  </div>`
             }
           </td>
           <td>
-            <strong>${u.apiCalls}</strong> API · <strong>${u.chatbotMsgs}</strong> Bot<br />
-            <small style="color:#6e6e73;">${u.productCount} prod. · ${u.bankVerifies} banco</small>
+            ${
+              u.role === "SUPERADMIN"
+                ? `<strong>${u.messagesUsed || 0}</strong> msgs (Ilimitado)<br /><small style="color:#6e6e73;">${u.apiCalls} API · ${u.productCount} prod.</small>`
+                : `<strong>${u.messagesUsed || 0} / ${u.messageLimit || 500}</strong> msgs<br />
+                   <small style="color:${u.trialExpired || u.quotaExceeded ? "#dc2626" : "#6e6e73"};">
+                     ${u.paymentStatus === "PAID" ? "Pagado" : u.trialExpired ? "Demo vencida" : `Demo: ${u.trialDaysLeft != null ? u.trialDaysLeft + "d" : "7d"}`} · ${u.productCount} prod.
+                   </small>`
+            }
           </td>
           <td>
             <button type="button" class="status-pill ${u.botEnabled ? "status-pill--active" : "status-pill--revoked"}" style="border:0;cursor:pointer;" data-adm-bot="${esc(u.id)}" data-adm-bot-val="${u.botEnabled ? "false" : "true"}">
@@ -296,6 +309,8 @@
                 ${u.role === "SUPERADMIN" ? "Hacer User" : "Hacer Admin"}
               </button>
               <button type="button" class="btn btn--secondary btn--xs" data-adm-rotate="${esc(u.id)}">Rotar Key</button>
+              ${u.role !== "SUPERADMIN" ? `<button type="button" class="btn btn--secondary btn--xs" data-adm-reset-usage="${esc(u.id)}">Reset msgs</button>` : ""}
+              ${u.role !== "SUPERADMIN" && u.paymentStatus !== "PAID" ? `<button type="button" class="btn btn--secondary btn--xs" data-adm-mark-paid="${esc(u.id)}">Activar Pagado</button>` : ""}
               <button type="button" class="btn btn--ghost-dark btn--xs" data-adm-active="${esc(u.id)}" data-adm-active-val="${u.isActive ? "false" : "true"}">
                 ${u.isActive ? "Suspender" : "Activar"}
               </button>
@@ -371,6 +386,21 @@
   }
 
   function bindAdminEvents() {
+    const sendWeeklyBtn = document.getElementById("admSendWeeklyReportsBtn");
+    if (sendWeeklyBtn) {
+      sendWeeklyBtn.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/admin/send-weekly-reports", {
+            method: "POST",
+            body: JSON.stringify({ forceAll: true })
+          });
+          toast(`Reportes semanales procesados: ${res.summary.processed} cliente(s) (${res.summary.sent} enviados por SMTP)`);
+        } catch (err) {
+          toast("Error enviando reportes: " + err.message);
+        }
+      });
+    }
+
     document.getElementById("adminRefreshBtn").addEventListener("click", () => {
       loadOverview().then(() => toast("Analíticas actualizadas"));
     });
@@ -400,6 +430,7 @@
             phone: document.getElementById("admNewPhone").value.trim(),
             role: "USER",
             planTier: document.getElementById("admNewPlan").value,
+            messageLimit: Number((document.getElementById("admNewMsgLimit") && document.getElementById("admNewMsgLimit").value) || 1500),
             businessType: document.getElementById("admNewRubro").value,
             password,
             confirmPassword
@@ -493,16 +524,31 @@
 
     document.getElementById("admUsersBody").addEventListener("change", async (e) => {
       const sel = e.target.closest("[data-adm-plan]");
-      if (!sel) return;
-      try {
-        await api(`/api/admin/users/${encodeURIComponent(sel.dataset.admPlan)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ planTier: sel.value })
-        });
-        toast(`Plan actualizado a ${sel.value}`);
-        await loadOverview();
-      } catch (err) {
-        toast(err.message);
+      if (sel) {
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(sel.dataset.admPlan)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ planTier: sel.value })
+          });
+          toast(`Plan actualizado a ${sel.value}`);
+          await loadOverview();
+        } catch (err) {
+          toast(err.message);
+        }
+        return;
+      }
+      const limSel = e.target.closest("[data-adm-limit]");
+      if (limSel) {
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(limSel.dataset.admLimit)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ messageLimit: Number(limSel.value) })
+          });
+          toast(`Límite actualizado a ${Number(limSel.value).toLocaleString("es-VE")} mensajes/mes`);
+          await loadOverview();
+        } catch (err) {
+          toast(err.message);
+        }
       }
     });
 
@@ -559,6 +605,36 @@
             method: "POST"
           });
           toast(`Nueva API Key generada: ${res.user.apiKey.slice(0, 16)}...`);
+          await loadOverview();
+        } catch (err) {
+          toast(err.message);
+        }
+        return;
+      }
+
+      const resetBtn = e.target.closest("[data-adm-reset-usage]");
+      if (resetBtn) {
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(resetBtn.dataset.admResetUsage)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ resetUsage: true })
+          });
+          toast("Contador de mensajes reiniciado a 0");
+          await loadOverview();
+        } catch (err) {
+          toast(err.message);
+        }
+        return;
+      }
+
+      const paidBtn = e.target.closest("[data-adm-mark-paid]");
+      if (paidBtn) {
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(paidBtn.dataset.admMarkPaid)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ paymentStatus: "PAID", resetUsage: true })
+          });
+          toast("Cuenta activada como PAGADA (demo desbloqueada)");
           await loadOverview();
         } catch (err) {
           toast(err.message);

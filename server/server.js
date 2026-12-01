@@ -36,6 +36,8 @@ const fetch = require("node-fetch");
 const { Pool } = require("pg");
 const { BANK_PROVIDERS, maskSecret, verifyBankPayment } = require("./bankApi");
 const whatsappBot = require("./whatsappBot");
+const { generateResilientAiReply, getAiEngineStatus } = require("./aiEngine");
+const mailer = require("./mailer");
 
 const PORT = Number(process.env.PORT || 3000);
 const DB_URL = (
@@ -148,9 +150,91 @@ const INITIAL_SUPERADMIN_PASS = process.env.SUPERADMIN_PASSWORD || "Zangetsu1531
 const pool = DB_URL
   ? new Pool({
       connectionString: DB_URL,
-      ssl: { rejectUnauthorized: false }
+      ssl: { rejectUnauthorized: false },
+      max: Number(process.env.PG_POOL_MAX || 25),
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 8000
     })
   : null;
+
+// Caché de inventario en RAM por empresa (TTL 30s) para soportar 1.000+ clientes simultáneos sin saturar Neon
+const INVENTORY_CACHE_TTL_MS = 30000;
+const tenantInventoryCache = new Map();
+
+function invalidateTenantInventoryCache(tenantId) {
+  if (tenantId) tenantInventoryCache.delete(tenantId);
+}
+
+async function getCachedTenantInventory(tenantId) {
+  const cached = tenantInventoryCache.get(tenantId);
+  if (cached && Date.now() - cached.fetchedAt < INVENTORY_CACHE_TTL_MS) {
+    return cached.rows;
+  }
+  const invRes = await pool.query(
+    `SELECT p.sku, p.name, p.active_ingredient, p.presentation, p.laboratory, p.base_price,
+            COALESCE(SUM(s.quantity), 0)::int AS quantity
+     FROM products p
+     LEFT JOIN stocks s ON s.product_id = p.id
+     WHERE p.tenant_id = $1 AND p.is_active = true
+     GROUP BY p.id
+     ORDER BY quantity DESC, p.name ASC
+     LIMIT 500`,
+    [tenantId]
+  );
+  tenantInventoryCache.set(tenantId, { rows: invRes.rows, fetchedAt: Date.now() });
+  return invRes.rows;
+}
+
+const TRIAL_DAYS = Number(process.env.TRIAL_DAYS || 7);
+const ALLOWED_MESSAGE_LIMITS = [500, 1500, 15000];
+
+function sanitizeMessageLimit(val, role) {
+  if (String(role || "").toUpperCase() === "SUPERADMIN") return 0;
+  const n = parseInt(val, 10);
+  if (ALLOWED_MESSAGE_LIMITS.includes(n)) return n;
+  if (Number.isFinite(n) && n >= 100 && n <= 100000) return n;
+  return 500;
+}
+
+function computeAccountLockState(row) {
+  if (!row || row.role === "SUPERADMIN") {
+    return {
+      isSuperadmin: true,
+      trialExpired: false,
+      trialDaysLeft: null,
+      quotaExceeded: false,
+      messagesUsed: Number((row && row.messages_used) || 0),
+      messageLimit: 0,
+      messagesRemaining: null,
+      locked: false,
+      lockReason: null
+    };
+  }
+
+  const now = Date.now();
+  const isTrial = String(row.payment_status || "TRIAL").toUpperCase() === "TRIAL";
+  const trialEndsMs = row.trial_ends_at ? new Date(row.trial_ends_at).getTime() : null;
+  const trialExpired = Boolean(isTrial && trialEndsMs && now > trialEndsMs);
+  const trialDaysLeft =
+    isTrial && trialEndsMs ? Math.max(0, Math.ceil((trialEndsMs - now) / (24 * 3600 * 1000))) : null;
+
+  const limit = Math.max(1, Number(row.message_limit || 500));
+  const used = Math.max(0, Number(row.messages_used || 0));
+  const remaining = Math.max(0, limit - used);
+  const quotaExceeded = used >= limit;
+
+  return {
+    isSuperadmin: false,
+    trialExpired,
+    trialDaysLeft,
+    quotaExceeded,
+    messagesUsed: used,
+    messageLimit: limit,
+    messagesRemaining: remaining,
+    locked: trialExpired,
+    lockReason: trialExpired ? "TRIAL_EXPIRED" : quotaExceeded ? "QUOTA_EXCEEDED" : null
+  };
+}
 
 let dbReady = false;
 let dbLastError = DB_URL ? null : "Falta configurar la variable DATABASE_URL en Railway → Variables.";
@@ -267,6 +351,7 @@ function signClientJwt(client) {
 }
 
 function sanitizeClient(row) {
+  const lock = computeAccountLockState(row);
   return {
     id: row.id,
     tenantId: row.tenant_id,
@@ -286,6 +371,15 @@ function sanitizeClient(row) {
     businessHours: row.business_hours,
     deliveryInfo: row.delivery_info,
     apiKey: row.api_key,
+    messageLimit: lock.messageLimit,
+    messagesUsed: lock.messagesUsed,
+    messagesRemaining: lock.messagesRemaining,
+    quotaExceeded: lock.quotaExceeded,
+    trialEndsAt: row.trial_ends_at || null,
+    trialDaysLeft: lock.trialDaysLeft,
+    trialExpired: lock.trialExpired,
+    locked: lock.locked,
+    lockReason: lock.lockReason,
     createdAt: row.created_at
   };
 }
@@ -391,11 +485,19 @@ async function createAccountInDb(db, opts) {
   const apiKey = generateTenantApiKey(tenantId, activeSecret);
   const clientId = uuidv4();
 
+  const safeMsgLimit = sanitizeMessageLimit(opts.messageLimit, safeRole);
+  const paymentStatusFinal = safeRole === "SUPERADMIN" ? "ADMIN" : opts.paymentStatus || "TRIAL";
+  const trialEndsAt =
+    safeRole !== "SUPERADMIN" && paymentStatusFinal === "TRIAL"
+      ? new Date(Date.now() + TRIAL_DAYS * 24 * 3600 * 1000).toISOString()
+      : null;
+
   const inserted = await db.query(
     `INSERT INTO web_clients
       (id, tenant_id, full_name, business_name, business_type, email, phone, password_hash,
-       role, is_active, plan_tier, payment_status, bot_enabled, bot_name, whatsapp_phone, api_key, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $11, true, 'Max', $12, $13, NOW(), NOW())
+       role, is_active, plan_tier, payment_status, message_limit, messages_used, billing_cycle_start, trial_ends_at,
+       bot_enabled, bot_name, whatsapp_phone, api_key, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $11, $12, 0, NOW(), $13, true, 'Max', $14, $15, NOW(), NOW())
      RETURNING *`,
     [
       clientId,
@@ -408,7 +510,9 @@ async function createAccountInDb(db, opts) {
       passwordHash,
       safeRole,
       safePlanTier,
-      safeRole === "SUPERADMIN" ? "ADMIN" : opts.paymentStatus || "TRIAL",
+      paymentStatusFinal,
+      safeMsgLimit,
+      trialEndsAt,
       cleanPhone,
       apiKey
     ]
@@ -451,6 +555,13 @@ async function ensureSchemaAndSeed() {
     );
     ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'USER';
     ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS message_limit INTEGER NOT NULL DEFAULT 500;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS messages_used INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS billing_cycle_start TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS quota_alert_sent_at TIMESTAMPTZ;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS trial_alert_sent_at TIMESTAMPTZ;
+    ALTER TABLE web_clients ADD COLUMN IF NOT EXISTS last_weekly_report_at TIMESTAMPTZ;
 
     CREATE TABLE IF NOT EXISTS usage_metrics (
       id           TEXT PRIMARY KEY,
@@ -528,8 +639,12 @@ async function ensureSchemaAndSeed() {
       WHERE name ~* 'ckekea|chekea' OR COALESCE(bot_signature, '') ~* 'ckekea|chekea';
 
       UPDATE web_clients
-      SET plan_tier = 'ADMIN', payment_status = 'ADMIN', updated_at = NOW()
-      WHERE role = 'SUPERADMIN' AND (plan_tier <> 'ADMIN' OR payment_status <> 'ADMIN');
+      SET plan_tier = 'ADMIN', payment_status = 'ADMIN', message_limit = 0, trial_ends_at = NULL, updated_at = NOW()
+      WHERE role = 'SUPERADMIN' AND (plan_tier <> 'ADMIN' OR payment_status <> 'ADMIN' OR message_limit <> 0);
+
+      UPDATE web_clients
+      SET trial_ends_at = created_at + INTERVAL '7 days', updated_at = NOW()
+      WHERE role <> 'SUPERADMIN' AND payment_status = 'TRIAL' AND trial_ends_at IS NULL;
     `)
     .catch((err) => console.warn("[Migration SINKR∞]", err.message));
 
@@ -562,9 +677,109 @@ async function safeJsonFetch(url, options) {
   }
 }
 
+async function triggerTrialExpiredEmailOnce(clientRow) {
+  if (!pool || !clientRow || clientRow.trial_alert_sent_at) return;
+  try {
+    const upd = await pool.query(
+      `UPDATE web_clients SET trial_alert_sent_at = NOW() WHERE id = $1 AND trial_alert_sent_at IS NULL RETURNING *`,
+      [clientRow.id]
+    );
+    if (!upd.rows.length) return;
+    const mailRes = await mailer.sendTrialExpiredEmail(upd.rows[0]);
+    await pool
+      .query(
+        `INSERT INTO operation_logs (id, tenant_id, operation, description, metadata, created_at)
+         VALUES ($1, $2, 'TRIAL_EXPIRED_EMAIL', $3, $4::jsonb, NOW())`,
+        [
+          uuidv4(),
+          clientRow.tenant_id,
+          `Demo de 7 días vencida (${clientRow.email})`,
+          JSON.stringify(mailRes)
+        ]
+      )
+      .catch(() => {});
+  } catch {
+    // silencioso
+  }
+}
+
+async function triggerQuotaExhaustedEmailOnce(clientRow) {
+  if (!pool || !clientRow || clientRow.quota_alert_sent_at) return;
+  try {
+    const upd = await pool.query(
+      `UPDATE web_clients SET quota_alert_sent_at = NOW() WHERE id = $1 AND quota_alert_sent_at IS NULL RETURNING *`,
+      [clientRow.id]
+    );
+    if (!upd.rows.length) return;
+    const mailRes = await mailer.sendQuotaExhaustedEmail(upd.rows[0]);
+    await pool
+      .query(
+        `INSERT INTO operation_logs (id, tenant_id, operation, description, metadata, created_at)
+         VALUES ($1, $2, 'QUOTA_EXCEEDED_EMAIL', $3, $4::jsonb, NOW())`,
+        [
+          uuidv4(),
+          clientRow.tenant_id,
+          `Límite de ${upd.rows[0].message_limit} mensajes agotado (${clientRow.email})`,
+          JSON.stringify(mailRes)
+        ]
+      )
+      .catch(() => {});
+  } catch {
+    // silencioso
+  }
+}
+
+async function runWeeklyReportsBatch(forceAll) {
+  if (!pool || !dbReady) return { processed: 0, sent: 0, results: [] };
+  const query = forceAll
+    ? `SELECT * FROM web_clients WHERE role <> 'SUPERADMIN' AND is_active = true`
+    : `SELECT * FROM web_clients
+       WHERE role <> 'SUPERADMIN'
+         AND is_active = true
+         AND (last_weekly_report_at IS NULL AND created_at <= NOW() - INTERVAL '7 days'
+              OR last_weekly_report_at <= NOW() - INTERVAL '7 days')`;
+
+  const res = await pool.query(query);
+  const results = [];
+  let sentCount = 0;
+
+  for (let i = 0; i < res.rows.length; i++) {
+    const client = res.rows[i];
+    const mailRes = await mailer.sendWeeklyUsageReportEmail(client);
+    await pool.query(`UPDATE web_clients SET last_weekly_report_at = NOW() WHERE id = $1`, [client.id]);
+    await pool
+      .query(
+        `INSERT INTO operation_logs (id, tenant_id, operation, description, metadata, created_at)
+         VALUES ($1, $2, 'WEEKLY_REPORT_EMAIL', $3, $4::jsonb, NOW())`,
+        [
+          uuidv4(),
+          client.tenant_id,
+          `Reporte semanal enviado a ${client.email} (restan ${Math.max(0, Number(client.message_limit || 500) - Number(client.messages_used || 0))} msgs)`,
+          JSON.stringify(mailRes)
+        ]
+      )
+      .catch(() => {});
+    if (mailRes.sent) sentCount += 1;
+    results.push({ email: client.email, businessName: client.business_name, sent: mailRes.sent, reason: mailRes.reason || "OK" });
+  }
+  return { processed: res.rows.length, sent: sentCount, results };
+}
+
 async function generateInventoryBotReply(clientRow, message, endpointLabel) {
   const started = Date.now();
   const tenantId = clientRow.tenant_id;
+
+  // 1) Verificar bloqueo por vencimiento de demo 7 días
+  const lock = computeAccountLockState(clientRow);
+  if (lock.trialExpired) {
+    triggerTrialExpiredEmailOnce(clientRow).catch(() => {});
+    return {
+      reply: "Tu demo gratuita de 7 días ha finalizado. Activa un plan en SINKR∞ para reactivar tu bot de inmediato.",
+      source: "Demo 7 días vencida",
+      blocked: true,
+      code: "TRIAL_EXPIRED"
+    };
+  }
 
   if (clientRow.bot_enabled === false) {
     return {
@@ -573,93 +788,42 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
     };
   }
 
-  const invRes = await pool.query(
-    `SELECT p.sku, p.name, p.active_ingredient, p.presentation, p.base_price,
-            COALESCE(SUM(s.quantity), 0)::int AS quantity
-     FROM products p
-     LEFT JOIN stocks s ON s.product_id = p.id
-     WHERE p.tenant_id = $1 AND p.is_active = true
-     GROUP BY p.id
-     ORDER BY quantity DESC, p.name ASC
-     LIMIT 60`,
-    [tenantId]
-  );
-
-  const catalogLines = invRes.rows.map(
-    (r, idx) =>
-      `${idx + 1}. ${r.name} (SKU: ${r.sku} | ${r.presentation} | Cat: ${r.active_ingredient}) — $${Number(r.base_price).toFixed(2)} — Stock: ${r.quantity}`
-  );
-
-  if (OPENROUTER_API_KEY) {
-    const systemPrompt = [
-      `Eres ${clientRow.bot_name || "Max"}, asesor humano de ventas de "${clientRow.business_name || "SINKR∞"}" (${clientRow.business_type || "RETAIL"}) atendiendo por WhatsApp.`,
-      `Horario: ${clientRow.business_hours || "Lunes a Sábado 8am - 7pm"}. Envíos: ${clientRow.delivery_info || "Sí, hacemos envíos y entregas en tienda."}.`,
-      `REGLAS: Responde corto, humano y directo (máximo 4 líneas). Usa ÚNICAMENTE los productos y precios reales del inventario abajo. No inventes precios ni productos.`,
-      ``,
-      `INVENTARIO REAL (${invRes.rows.length} productos):`,
-      catalogLines.length ? catalogLines.join("\n") : "(Inventario vacío todavía)"
-    ].join("\n");
-
-    const aiRes = await safeJsonFetch(OPENROUTER_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-        "Content-Type": "application/json",
-        "X-Title": `SINKROO-${clientRow.business_name || "Bot"}`
-      },
-      body: JSON.stringify({
-        model: OPENROUTER_MODEL,
-        temperature: 0.3,
-        max_tokens: 300,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message }
-        ]
-      })
-    });
-
-    const content =
-      aiRes.ok &&
-      aiRes.data &&
-      aiRes.data.choices &&
-      aiRes.data.choices[0] &&
-      aiRes.data.choices[0].message &&
-      aiRes.data.choices[0].message.content;
-
-    const tokensUsed = (aiRes.data && aiRes.data.usage && aiRes.data.usage.total_tokens) || 0;
-    if (content) {
-      recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", tokensUsed, Date.now() - started);
+  // 2) Control atómico de cuota mensual de mensajes (solo aplica a usuarios comunes)
+  if (!lock.isSuperadmin) {
+    const consumed = await pool.query(
+      `UPDATE web_clients
+       SET messages_used = messages_used + 1, updated_at = NOW()
+       WHERE id = $1 AND messages_used < message_limit
+       RETURNING *`,
+      [clientRow.id]
+    );
+    if (!consumed.rows.length) {
+      triggerQuotaExhaustedEmailOnce(clientRow).catch(() => {});
       return {
-        reply: content.trim(),
-        source: `OpenRouter AI + Neon (${invRes.rows.length} productos)`
+        reply: `Has alcanzado el límite de ${lock.messageLimit} mensajes de tu plan. Enviamos una alerta a tu correo (${clientRow.email}); amplía tu paquete de mensajes para continuar.`,
+        source: "Límite de mensajes alcanzado",
+        blocked: true,
+        code: "QUOTA_EXCEEDED"
       };
     }
+    const updatedRow = consumed.rows[0];
+    if (Number(updatedRow.messages_used) >= Number(updatedRow.message_limit)) {
+      triggerQuotaExhaustedEmailOnce(updatedRow).catch(() => {});
+    }
+  } else {
+    pool.query(`UPDATE web_clients SET messages_used = messages_used + 1 WHERE id = $1`, [clientRow.id]).catch(() => {});
   }
 
-  recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
-  if (!invRes.rows.length) {
-    return {
-      reply: `Hola. Soy ${clientRow.bot_name || "Max"} de ${clientRow.business_name || "SINKR∞"}. Aún no hay productos cargados en el inventario; sube tu CSV o agrega artículos desde el Dashboard para que los asimile al instante.`,
-      source: "Neon Catalog Engine"
-    };
-  }
+  // 3) Leer inventario desde caché RAM (30s) para soportar 1.000+ usuarios simultáneos sin saturar Neon
+  const allProducts = await getCachedTenantInventory(tenantId);
 
-  const q = String(message || "").toLowerCase();
-  const matches = invRes.rows.filter(
-    (r) =>
-      r.name.toLowerCase().includes(q) ||
-      r.sku.toLowerCase().includes(q) ||
-      String(r.active_ingredient || "").toLowerCase().includes(q)
-  );
-  const listToShow = matches.length ? matches.slice(0, 6) : invRes.rows.slice(0, 6);
-  const lines = listToShow.map(
-    (r, i) =>
-      `${i + 1}. *${r.name}* — *$${Number(r.base_price).toFixed(2)}* (${r.quantity > 0 ? `${r.quantity} disponibles` : "Agotado"})`
-  );
+  // 4) Motor IA resiliente (Plan A: OpenRouter <-> Plan B: Google Gemini <-> Plan C: Catálogo instantáneo)
+  const aiOut = await generateResilientAiReply(clientRow, allProducts, message);
+  recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", aiOut.tokensUsed || 0, Date.now() - started);
 
   return {
-    reply: `${matches.length ? `Encontrado en ${clientRow.business_name}:` : `Catálogo disponible en ${clientRow.business_name}:`}\n${lines.join("\n")}\n\nIndícame el producto y cantidad que deseas.`,
-    source: `Neon Catalog Engine (${invRes.rows.length} productos)`
+    reply: aiOut.reply,
+    source: aiOut.source
   };
 }
 
@@ -776,6 +940,19 @@ function requireSuperadmin(req, res, next) {
   next();
 }
 
+function requireActiveSubscription(req, res, next) {
+  const lock = computeAccountLockState(req.client);
+  if (lock.trialExpired) {
+    triggerTrialExpiredEmailOnce(req.client).catch(() => {});
+    return res.status(402).json({
+      success: false,
+      code: "TRIAL_EXPIRED",
+      error: "Tu demo gratis de 7 días ha finalizado. Activa un plan para desbloquear tu cuenta y tu bot."
+    });
+  }
+  next();
+}
+
 // ============================================================================
 // HEALTH CHECK (SIEMPRE RESPONDE 200 PARA EVITAR CRASH-LOOP EN RAILWAY)
 // ============================================================================
@@ -794,10 +971,12 @@ app.get("/api/health", async (_req, res) => {
   res.json({
     status: "ok",
     mode: "STANDALONE_INDEPENDENT",
-    service: "ckekea-standalone-platform",
+    service: "sinkroo-standalone-platform",
     database: dbStatus,
     dbHint: dbLastError,
     whatsapp: { active: wa.active, status: wa.status, phone: wa.connectedPhone },
+    aiEngine: getAiEngineStatus(),
+    smtpConfigured: mailer.isSmtpConfigured(),
     bankProviders: Object.keys(BANK_PROVIDERS),
     timestamp: new Date().toISOString()
   });
@@ -834,7 +1013,8 @@ app.post("/api/auth/register", requireDb, authRateLimit, async (req, res) => {
     phone = "",
     password,
     confirmPassword,
-    planTier = "ESTANDAR"
+    planTier = "ESTANDAR",
+    messageLimit = 500
   } = req.body || {};
 
   if (!fullName || !businessName || !email || !password) {
@@ -864,6 +1044,7 @@ app.post("/api/auth/register", requireDb, authRateLimit, async (req, res) => {
       phone,
       password,
       planTier,
+      messageLimit,
       role: "USER"
     });
     await db.query("COMMIT");
@@ -1078,13 +1259,14 @@ app.post("/api/bank/verify-payment", requireAuth, async (req, res) => {
 });
 
 app.post("/api/payments/confirm", requireAuth, async (req, res) => {
-  const { planTier = "PRO", reference, originBank = "Mercantil (0105)", amountUsd = 49, amountBs = 0 } = req.body || {};
+  const { planTier = "PRO", messageLimit = 1500, reference, originBank = "Mercantil (0105)", amountUsd = 49, amountBs = 0 } = req.body || {};
   if (!reference || String(reference).trim().length < 4) {
     return res.status(400).json({ success: false, error: "Referencia de pago inválida." });
   }
   const safePlan = ["ESTANDAR", "PRO", "GOLD"].includes(String(planTier).toUpperCase())
     ? String(planTier).toUpperCase()
     : "PRO";
+  const safeLimit = sanitizeMessageLimit(messageLimit, req.client.role);
   const prismaPlan = safePlan === "ESTANDAR" ? "LITE" : "PRO";
 
   const globalBank = await pool.query(`SELECT * FROM bank_integrations WHERE scope = 'GLOBAL' LIMIT 1`);
@@ -1096,9 +1278,13 @@ app.post("/api/payments/confirm", requireAuth, async (req, res) => {
   try {
     await db.query("BEGIN");
     const updated = await db.query(
-      `UPDATE web_clients SET plan_tier = $1, payment_status = 'PAID', payment_reference = $2, updated_at = NOW()
-       WHERE id = $3 RETURNING *`,
-      [safePlan, String(reference).trim(), req.client.id]
+      `UPDATE web_clients
+       SET plan_tier = $1, payment_status = 'PAID', payment_reference = $2,
+           message_limit = $3, messages_used = 0, billing_cycle_start = NOW(),
+           quota_alert_sent_at = NULL, trial_ends_at = NULL, trial_alert_sent_at = NULL,
+           updated_at = NOW()
+       WHERE id = $4 RETURNING *`,
+      [safePlan, String(reference).trim(), safeLimit, req.client.id]
     );
     await db.query(`UPDATE tenants SET plan = $1::"PlanType", updated_at = NOW() WHERE id = $2`, [
       prismaPlan, req.client.tenant_id
@@ -1195,6 +1381,7 @@ async function upsertProductsForTenant(tenantId, items) {
       imported += 1;
     }
     await db.query("COMMIT");
+    invalidateTenantInventoryCache(tenantId);
     return imported;
   } catch (err) {
     await db.query("ROLLBACK").catch(() => {});
@@ -1537,7 +1724,7 @@ app.get("/api/inventory", requireAuth, async (req, res) => {
   }
 });
 
-app.post("/api/inventory", requireAuth, async (req, res) => {
+app.post("/api/inventory", requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const count = await upsertProductsForTenant(req.client.tenant_id, [req.body]);
     if (!count) return res.status(400).json({ success: false, error: "Indica al menos nombre y precio mayor a 0." });
@@ -1548,7 +1735,7 @@ app.post("/api/inventory", requireAuth, async (req, res) => {
   }
 });
 
-app.post(["/api/inventory/bulk", "/api/v1/stock/import"], requireAuth, async (req, res) => {
+app.post(["/api/inventory/bulk", "/api/v1/stock/import"], requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const { items, csvText, rawText } = req.body || {};
     let parsed = Array.isArray(items) ? items.map((it) => mapObjectRowToProduct(it) || it) : [];
@@ -1565,7 +1752,7 @@ app.post(["/api/inventory/bulk", "/api/v1/stock/import"], requireAuth, async (re
 });
 
 // Carga directa de inventario desde Excel (.xlsx / .xls), PDF (.pdf), CSV o JSON
-app.post("/api/inventory/upload-file", requireAuth, async (req, res) => {
+app.post("/api/inventory/upload-file", requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const { filename = "", fileBase64 = "" } = req.body || {};
     if (!fileBase64) {
@@ -1638,11 +1825,12 @@ app.get("/api/inventory/template.xlsx", (_req, res) => {
   }
 });
 
-app.delete("/api/inventory/:productId", requireAuth, async (req, res) => {
+app.delete("/api/inventory/:productId", requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     await pool.query(`UPDATE products SET is_active = false, updated_at = NOW() WHERE id = $1 AND tenant_id = $2`, [
       req.params.productId, req.client.tenant_id
     ]);
+    invalidateTenantInventoryCache(req.client.tenant_id);
     recordUsage(req.client.tenant_id, "API_CALL", "/api/inventory/delete", 0, 0);
     res.json({ success: true });
   } catch (err) {
@@ -1677,7 +1865,7 @@ app.get("/api/v1/bot/qr", requireAuth, (_req, res) => {
   res.json({ success: true, data: { status: wa.status, qrBase64: wa.qrBase64 } });
 });
 
-app.post(["/api/bot/toggle", "/api/v1/bot/toggle"], requireAuth, async (req, res) => {
+app.post(["/api/bot/toggle", "/api/v1/bot/toggle"], requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const requested = req.body && typeof req.body.active === "boolean" ? req.body.active : !req.client.bot_enabled;
     const updated = await pool.query(
@@ -1695,7 +1883,7 @@ app.post(["/api/bot/toggle", "/api/v1/bot/toggle"], requireAuth, async (req, res
   }
 });
 
-app.post(["/api/bot/restart", "/api/v1/bot/restart"], requireAuth, async (req, res) => {
+app.post(["/api/bot/restart", "/api/v1/bot/restart"], requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const wa = await whatsappBot.restart();
     recordUsage(req.client.tenant_id, "API_CALL", req.path, 0, 0);
@@ -1705,7 +1893,7 @@ app.post(["/api/bot/restart", "/api/v1/bot/restart"], requireAuth, async (req, r
   }
 });
 
-app.post(["/api/bot/pairing-code", "/api/v1/bot/pairing-code"], requireAuth, async (req, res) => {
+app.post(["/api/bot/pairing-code", "/api/v1/bot/pairing-code"], requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const phone = (req.body && req.body.phone) || req.client.whatsapp_phone || "";
     const data = await whatsappBot.requestPairingCode(phone);
@@ -1750,12 +1938,41 @@ app.put("/api/bot/settings", requireAuth, async (req, res) => {
 });
 
 // Chat interno del Dashboard
-app.post("/api/bot/chat", requireAuth, async (req, res) => {
+app.post("/api/bot/chat", requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const message = String((req.body && req.body.message) || "").trim();
     if (!message) return res.status(400).json({ success: false, error: "Escribe un mensaje." });
     const out = await generateInventoryBotReply(req.client, message, "/api/bot/chat");
-    res.json({ success: true, reply: out.reply, source: out.source });
+    const refreshed = await pool.query(`SELECT messages_used, message_limit, role FROM web_clients WHERE id = $1 LIMIT 1`, [req.client.id]);
+    const r = refreshed.rows[0] || {};
+    res.json({
+      success: true,
+      reply: out.reply,
+      source: out.source,
+      blocked: Boolean(out.blocked),
+      code: out.code || null,
+      usage: {
+        messagesUsed: Number(r.messages_used || 0),
+        messageLimit: r.role === "SUPERADMIN" ? 0 : Number(r.message_limit || 500)
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Envío manual de reporte semanal personalizado al correo del propio usuario
+app.post("/api/account/send-weekly-report", requireAuth, async (req, res) => {
+  try {
+    const mailRes = await mailer.sendWeeklyUsageReportEmail(req.client);
+    res.json({
+      success: true,
+      sent: mailRes.sent,
+      smtpConfigured: mailer.isSmtpConfigured(),
+      message: mailRes.sent
+        ? `Reporte semanal enviado a ${req.client.email}.`
+        : `Reporte generado para ${req.client.email} (configura SMTP_HOST/SMTP_USER/SMTP_PASS en Railway para envío por correo).`
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1764,7 +1981,7 @@ app.post("/api/bot/chat", requireAuth, async (req, res) => {
 // ============================================================================
 // 5. API PÚBLICA SAAS (/api/v1/chatbot/*) — 100% EMBEBIDA EN ESTE SERVIDOR
 // ============================================================================
-app.post("/api/v1/chatbot/message", requireAuth, async (req, res) => {
+app.post("/api/v1/chatbot/message", requireAuth, requireActiveSubscription, async (req, res) => {
   try {
     const message = String((req.body && req.body.message) || "").trim();
     if (!message) return res.status(400).json({ success: false, error: { message: "message requerido" } });
@@ -1881,6 +2098,7 @@ app.get("/api/admin/overview", requireAuth, requireSuperadmin, async (_req, res)
         SELECT
           wc.id, wc.tenant_id, wc.full_name, wc.business_name, wc.business_type, wc.email,
           wc.phone, wc.role, wc.is_active, wc.plan_tier, wc.payment_status, wc.bot_enabled,
+          wc.message_limit, wc.messages_used, wc.trial_ends_at,
           wc.api_key, wc.created_at,
           COALESCE(p_agg.product_count, 0)::int AS product_count,
           COALESCE(u_agg.api_calls, 0)::int AS api_calls,
@@ -1921,15 +2139,21 @@ app.get("/api/admin/overview", requireAuth, requireSuperadmin, async (_req, res)
       pool.query(`SELECT * FROM bank_integrations WHERE scope = 'GLOBAL' LIMIT 1`)
     ]);
 
-    const companies = companiesRes.rows.map((r) => ({
-      id: r.id, tenantId: r.tenant_id, fullName: r.full_name, businessName: r.business_name,
-      businessType: r.business_type, email: r.email, phone: r.phone, role: r.role,
-      isActive: r.is_active !== false, planTier: r.plan_tier, paymentStatus: r.payment_status,
-      botEnabled: r.bot_enabled, apiKey: r.api_key, productCount: r.product_count,
-      apiCalls: r.api_calls, chatbotMsgs: r.chatbot_msgs, bankVerifies: r.bank_verifies,
-      tokensUsed: r.tokens_used, totalUsage: r.api_calls + r.chatbot_msgs + r.bank_verifies,
-      createdAt: r.created_at
-    }));
+    const companies = companiesRes.rows.map((r) => {
+      const lock = computeAccountLockState(r);
+      return {
+        id: r.id, tenantId: r.tenant_id, fullName: r.full_name, businessName: r.business_name,
+        businessType: r.business_type, email: r.email, phone: r.phone, role: r.role,
+        isActive: r.is_active !== false, planTier: r.plan_tier, paymentStatus: r.payment_status,
+        botEnabled: r.bot_enabled, apiKey: r.api_key, productCount: r.product_count,
+        apiCalls: r.api_calls, chatbotMsgs: r.chatbot_msgs, bankVerifies: r.bank_verifies,
+        tokensUsed: r.tokens_used, totalUsage: r.api_calls + r.chatbot_msgs + r.bank_verifies,
+        messageLimit: lock.messageLimit, messagesUsed: lock.messagesUsed,
+        messagesRemaining: lock.messagesRemaining, trialDaysLeft: lock.trialDaysLeft,
+        trialExpired: lock.trialExpired, quotaExceeded: lock.quotaExceeded,
+        createdAt: r.created_at
+      };
+    });
 
     const totals = companies.reduce(
       (acc, c) => {
@@ -1962,7 +2186,7 @@ app.get("/api/admin/overview", requireAuth, requireSuperadmin, async (_req, res)
 app.post("/api/admin/users", requireAuth, requireSuperadmin, async (req, res) => {
   const {
     fullName, businessName, businessType = "RETAIL", email, phone = "",
-    password, confirmPassword, role = "USER", planTier = "PRO", paymentStatus = "PAID"
+    password, confirmPassword, role = "USER", planTier = "PRO", messageLimit = 1500, paymentStatus = "PAID"
   } = req.body || {};
 
   if (!fullName || !businessName || !email || !password) {
@@ -1983,7 +2207,7 @@ app.post("/api/admin/users", requireAuth, requireSuperadmin, async (req, res) =>
       return res.status(409).json({ success: false, error: "Ese correo ya está registrado." });
     }
     const row = await createAccountInDb(db, {
-      fullName, businessName, businessType, email: normalizedEmail, phone, password, role, planTier, paymentStatus
+      fullName, businessName, businessType, email: normalizedEmail, phone, password, role, planTier, messageLimit, paymentStatus
     });
     await db
       .query(
@@ -2005,7 +2229,7 @@ app.post("/api/admin/users", requireAuth, requireSuperadmin, async (req, res) =>
 app.patch("/api/admin/users/:id", requireAuth, requireSuperadmin, async (req, res) => {
   try {
     const targetId = req.params.id;
-    const { role, isActive, planTier, paymentStatus, botEnabled, newPassword } = req.body || {};
+    const { role, isActive, planTier, paymentStatus, botEnabled, newPassword, messageLimit, resetUsage, extendTrialDays } = req.body || {};
     const targetRes = await pool.query(`SELECT * FROM web_clients WHERE id = $1 LIMIT 1`, [targetId]);
     if (!targetRes.rows.length) return res.status(404).json({ success: false, error: "Usuario no encontrado." });
     const target = targetRes.rows[0];
@@ -2024,13 +2248,30 @@ app.patch("/api/admin/users/:id", requireAuth, requireSuperadmin, async (req, re
       nextPlan = ["ESTANDAR", "PRO", "GOLD"].includes(target.plan_tier) ? target.plan_tier : "ESTANDAR";
     }
     const nextPay = nextRole === "SUPERADMIN" ? "ADMIN" : paymentStatus ? String(paymentStatus).toUpperCase() : target.payment_status;
+    const nextLimit =
+      nextRole === "SUPERADMIN"
+        ? 0
+        : typeof messageLimit !== "undefined"
+          ? sanitizeMessageLimit(messageLimit, nextRole)
+          : target.message_limit || 500;
+    const nextUsed = resetUsage ? 0 : target.messages_used || 0;
+    const nextQuotaAlert = resetUsage ? null : target.quota_alert_sent_at;
+    let nextTrialEnds = target.trial_ends_at;
+    if (nextRole === "SUPERADMIN" || nextPay === "PAID") {
+      nextTrialEnds = null;
+    } else if (Number(extendTrialDays) > 0) {
+      nextTrialEnds = new Date(Date.now() + Number(extendTrialDays) * 24 * 3600 * 1000).toISOString();
+    }
     const nextBot = typeof botEnabled === "boolean" ? botEnabled : target.bot_enabled;
     const nextPassHash = newPassword && String(newPassword).length >= 6 ? await hashPassword(String(newPassword)) : target.password_hash;
 
     const updated = await pool.query(
-      `UPDATE web_clients SET role = $1, is_active = $2, plan_tier = $3, payment_status = $4,
-       bot_enabled = $5, password_hash = $6, updated_at = NOW() WHERE id = $7 RETURNING *`,
-      [nextRole, nextActive, nextPlan, nextPay, nextBot, nextPassHash, targetId]
+      `UPDATE web_clients
+       SET role = $1, is_active = $2, plan_tier = $3, payment_status = $4,
+           message_limit = $5, messages_used = $6, quota_alert_sent_at = $7, trial_ends_at = $8,
+           bot_enabled = $9, password_hash = $10, updated_at = NOW()
+       WHERE id = $11 RETURNING *`,
+      [nextRole, nextActive, nextPlan, nextPay, nextLimit, nextUsed, nextQuotaAlert, nextTrialEnds, nextBot, nextPassHash, targetId]
     );
     await pool.query(`UPDATE tenants SET plan = $1::"PlanType", whatsapp_enabled = $2, updated_at = NOW() WHERE id = $3`, [
       nextPlan === "ESTANDAR" ? "LITE" : "PRO", nextBot, target.tenant_id
@@ -2063,6 +2304,16 @@ app.delete("/api/admin/users/:id", requireAuth, requireSuperadmin, async (req, r
     if (!target.rows.length) return res.status(404).json({ success: false, error: "Usuario no encontrado." });
     await pool.query(`DELETE FROM tenants WHERE id = $1`, [target.rows[0].tenant_id]);
     res.json({ success: true, deletedEmail: target.rows[0].email });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/admin/send-weekly-reports", requireAuth, requireSuperadmin, async (req, res) => {
+  try {
+    const forceAll = Boolean(req.body && req.body.forceAll);
+    const summary = await runWeeklyReportsBatch(forceAll);
+    res.json({ success: true, smtpConfigured: mailer.isSmtpConfigured(), summary });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2151,7 +2402,12 @@ app.listen(PORT, "0.0.0.0", () => {
 
   ensureSchemaAndSeed()
     .then(() => {
-      // Esperar 5s para que Railway valide el healthcheck HTTP antes de lanzar Chromium
+      // Programador automático de reportes semanales personalizados por correo (revisa cada hora)
+      setInterval(() => {
+        runWeeklyReportsBatch(false).catch((err) => console.warn("[WeeklyReport]", err.message));
+      }, 3600000);
+
+      // Esperar 5s para que Railway valide el healthcheck HTTP antes de iniciar Baileys
       if (process.env.WHATSAPP_ENABLED !== "false") {
         setTimeout(() => {
           whatsappBot.initialize().catch((err) => {

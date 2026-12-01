@@ -202,6 +202,7 @@
               businessName: document.getElementById("regBusinessName").value.trim(),
               businessType: document.getElementById("regBusinessType").value,
               planTier: document.getElementById("regPlanTier").value,
+              messageLimit: Number((document.getElementById("regMessageLimit") && document.getElementById("regMessageLimit").value) || 500),
               email: document.getElementById("regEmail").value.trim(),
               phone: document.getElementById("regPhone").value.trim(),
               password,
@@ -248,6 +249,73 @@
       if (txt) txt.textContent = enabled ? "Apagar Bot" : "Encender Bot";
     }
 
+    function renderQuotaCard(client) {
+      const card = document.getElementById("dashQuotaCard");
+      const lockBanner = document.getElementById("dashTrialLockBanner");
+      const headline = document.getElementById("dashQuotaHeadline");
+      const sub = document.getElementById("dashQuotaSub");
+      const bar = document.getElementById("dashQuotaBarFill");
+      const trialPill = document.getElementById("dashTrialCountdownPill");
+      const upgBtn = document.getElementById("dashQuotaUpgradeBtn");
+      if (!card) return;
+
+      const isAdmin = client.role === "SUPERADMIN";
+      const used = Number(client.messagesUsed || 0);
+      const limit = Number(client.messageLimit || 500);
+
+      if (isAdmin) {
+        if (lockBanner) lockBanner.hidden = true;
+        if (trialPill) trialPill.hidden = true;
+        if (upgBtn) upgBtn.hidden = true;
+        if (headline) headline.textContent = `${used.toLocaleString("es-VE")} mensajes procesados (Ilimitado · Admin)`;
+        if (sub) sub.textContent = "Cuenta Superadmin sin límite de mensajes ni vencimiento de demo · Doble motor IA (OpenRouter + Gemini) activo.";
+        if (bar) {
+          bar.style.width = "100%";
+          bar.style.background = "linear-gradient(90deg,#0e95e8,#2ad8c6)";
+        }
+        return;
+      }
+
+      const remaining = Math.max(0, limit - used);
+      const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+      if (headline) {
+        headline.textContent = `${used.toLocaleString("es-VE")} / ${limit.toLocaleString("es-VE")} mensajes utilizados (${pct}%)`;
+      }
+      if (sub) {
+        sub.textContent =
+          remaining === 0
+            ? `Has agotado tus ${limit.toLocaleString("es-VE")} mensajes. Enviamos una alerta a ${client.email}. Amplía tu paquete para reactivar el bot.`
+            : `Te quedan ${remaining.toLocaleString("es-VE")} mensajes disponibles · Reporte semanal automático a ${client.email}.`;
+      }
+      if (bar) {
+        bar.style.width = `${pct}%`;
+        bar.style.background = pct >= 95 ? "#dc2626" : pct >= 75 ? "#f59e0b" : "#0071e3";
+      }
+      if (upgBtn) upgBtn.hidden = false;
+
+      if (trialPill) {
+        if (client.paymentStatus === "TRIAL" && client.trialDaysLeft !== null && typeof client.trialDaysLeft !== "undefined") {
+          trialPill.hidden = false;
+          trialPill.textContent = client.trialExpired
+            ? "Demo vencida (Bloqueado)"
+            : `Demo gratis: ${client.trialDaysLeft} día(s) restante(s)`;
+        } else {
+          trialPill.hidden = true;
+        }
+      }
+
+      if (lockBanner) {
+        lockBanner.hidden = !client.trialExpired;
+      }
+      // Si la demo de 7 días venció, deshabilitar botones operativos en pantalla hasta que active plan
+      if (client.trialExpired) {
+        ["dashBotToggleBtn", "dashRestartBotBtn", "dashRestartWaInlineBtn", "invBrowseBtn"].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = true;
+        });
+      }
+    }
+
     function hydrateClientUI(client, stats) {
       currentClient = client;
       const isAdmin = client.role === "SUPERADMIN";
@@ -270,13 +338,18 @@
         if (payBadge) {
           payBadge.hidden = false;
           payBadge.textContent =
-            client.paymentStatus === "PAID" ? `PAGADO (Ref ${client.paymentReference || "Verificado"})` : "MODO PRUEBA";
+            client.paymentStatus === "PAID"
+              ? `PAGADO (Ref ${client.paymentReference || "Verificado"})`
+              : client.trialExpired
+                ? "DEMO VENCIDA"
+                : `DEMO 7 DÍAS (${client.trialDaysLeft != null ? client.trialDaysLeft + "d" : "Activa"})`;
         }
         if (superBtn) superBtn.hidden = true;
         if (upgradeBtn) upgradeBtn.hidden = false;
-        // Garantizar que un usuario común nunca vea ningún enlace al Panel Admin en el menú
         document.querySelectorAll('a[href="admin.html"]').forEach((el) => el.remove());
       }
+
+      renderQuotaCard(client);
 
       document.getElementById("kpiApiKeyPreview").textContent = `${client.apiKey.slice(0, 14)}•••${client.apiKey.slice(-4)}`;
       document.getElementById("dashTestBotTitle").textContent = `Probar a ${client.botName || "Max"} con tu Inventario`;
@@ -401,6 +474,10 @@
           body: JSON.stringify({ message: clean })
         });
         appendTestMsg(res.reply, "bot", res.source || "Tu Bot");
+        if (currentClient && res.usage) {
+          currentClient.messagesUsed = res.usage.messagesUsed;
+          renderQuotaCard(currentClient);
+        }
       } catch (err) {
         appendTestMsg("Error probando el bot: " + err.message, "bot", "Sistema");
       }
@@ -438,6 +515,18 @@
     const restartBtn2 = document.getElementById("dashRestartWaInlineBtn");
     if (restartBtn1) restartBtn1.addEventListener("click", handleRestartWa);
     if (restartBtn2) restartBtn2.addEventListener("click", handleRestartWa);
+
+    const weeklyBtn = document.getElementById("dashSendWeeklyReportBtn");
+    if (weeklyBtn) {
+      weeklyBtn.addEventListener("click", async () => {
+        try {
+          const res = await apiRequest("/api/account/send-weekly-report", { method: "POST", body: "{}" });
+          toast(res.message || "Reporte semanal procesado");
+        } catch (err) {
+          toast("Error enviando reporte: " + err.message);
+        }
+      });
+    }
 
     document.getElementById("dashCopyApiKeyBtn").addEventListener("click", () => {
       if (!currentClient) return;

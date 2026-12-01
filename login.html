@@ -84,13 +84,22 @@
                 </select>
               </div>
               <div class="field-light">
-                <label for="regPlanTier">Plan inicial</label>
+                <label for="regPlanTier">Plan inicial (7 días demo gratis)</label>
                 <select id="regPlanTier" required>
-                  <option value="ESTANDAR">Estándar ($19/mes)</option>
-                  <option value="PRO" selected>Pro ($49/mes)</option>
-                  <option value="GOLD">Gold ($119/mes)</option>
+                  <option value="ESTANDAR">Estándar ($35 base + desde $15/mes)</option>
+                  <option value="PRO" selected>Pro ($60 base + desde $29/mes)</option>
+                  <option value="GOLD">Gold ($120 base + desde $49/mes)</option>
                 </select>
               </div>
+            </div>
+
+            <div class="field-light">
+              <label for="regMessageLimit">Paquete de mensajes IA / mes</label>
+              <select id="regMessageLimit" required>
+                <option value="500" selected>Hasta 500 mensajes / mes</option>
+                <option value="1500">Hasta 1.500 mensajes / mes</option>
+                <option value="15000">Hasta 15.000 mensajes / mes (Alto tráfico / Farmacias)</option>
+              </select>
             </div>
 
             <div class="form-row-2">

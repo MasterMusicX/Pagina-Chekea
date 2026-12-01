@@ -39,6 +39,7 @@
 
   const state = {
     billing: "monthly",
+    selectedMessageTier: 1500,
     exchangeRateBs: loadNumber(STORAGE_KEYS.EXCHANGE_RATE, BASE.payment.exchangeRateBs),
     apiConfig: Object.assign(
       {},
@@ -147,11 +148,16 @@
     return BASE.plans.find((p) => p.id === planId) || BASE.plans[1];
   }
 
-  function getPlanPriceUsd(plan) {
-    if (state.billing === "annual") {
-      return Math.round(plan.priceUsdMonthly * (1 - BASE.payment.annualDiscountPercent / 100));
+  function getPlanPriceUsd(plan, tierOverride) {
+    const tier = Number(tierOverride || state.selectedMessageTier || 1500);
+    if (plan && plan.tiers && plan.tiers[tier]) {
+      return Number(plan.tiers[tier]);
     }
-    return plan.priceUsdMonthly;
+    return Number((plan && plan.priceUsdMonthly) || 25);
+  }
+
+  function getPlanSetupUsd(plan) {
+    return Number((plan && plan.setupUsd) || 0);
   }
 
   function buildWhatsAppUrl(message, phoneRaw) {
@@ -264,9 +270,33 @@
     if (rateEl) rateEl.textContent = `${formatRate(state.exchangeRateBs)} Bs/USD`;
     if (!grid) return;
 
+    // Si los planes están definidos directamente en el HTML de planes.html, actualiza solo precios/Bs/tier activo sin sobreescribir el HTML
+    if (grid.getAttribute("data-static-plans") === "1") {
+      const tier = Number(state.selectedMessageTier || 1500);
+      grid.querySelectorAll("[data-plan-card]").forEach((card) => {
+        const setupUsd = Number(card.getAttribute("data-setup-usd") || 0);
+        const monthlyUsd = Number(card.getAttribute(`data-tier-${tier}`) || card.getAttribute("data-tier-1500") || 25);
+        const totalInitialUsd = setupUsd + monthlyUsd;
+        const usdEl = card.querySelector("[data-plan-monthly-usd]");
+        const bsEl = card.querySelector("[data-plan-bs]");
+        if (usdEl) usdEl.textContent = `$${monthlyUsd}`;
+        if (bsEl) {
+          bsEl.textContent = `≈ Bs. ${formatBs(monthlyUsd)}/mes · Inicio total $${totalInitialUsd} USD (Bs. ${formatBs(totalInitialUsd)})`;
+        }
+        card.querySelectorAll("[data-tier-row]").forEach((li) => {
+          li.classList.toggle("is-selected", Number(li.getAttribute("data-tier-row")) === tier);
+        });
+      });
+      document.querySelectorAll("[data-msg-tier]").forEach((btn) => {
+        btn.classList.toggle("is-active", Number(btn.getAttribute("data-msg-tier")) === tier);
+      });
+      return;
+    }
+
     grid.innerHTML = BASE.plans
       .map((plan) => {
         const priceUsd = getPlanPriceUsd(plan);
+        const setupUsd = getPlanSetupUsd(plan);
         const bsFormatted = formatBs(priceUsd);
         const cardClass = plan.featured
           ? "plan-card plan-card--featured"
@@ -274,7 +304,6 @@
             ? "plan-card plan-card--gold"
             : "plan-card";
         const btnClass = plan.featured || plan.id === "gold" ? "btn--primary" : "btn--secondary";
-        const billingSuffix = state.billing === "annual" ? "/ mes (anual)" : "/ mes";
 
         return `
           <article class="${cardClass}">
@@ -286,14 +315,9 @@
               <div class="plan-card__price-box">
                 <div class="plan-card__price">
                   <strong>$${priceUsd}</strong>
-                  <span>USD ${billingSuffix}</span>
+                  <span>USD / mes (+ $${setupUsd} base)</span>
                 </div>
                 <div class="plan-card__bs">≈ Bs. ${bsFormatted} vía Pago Móvil Mercantil</div>
-              </div>
-
-              <div class="plan-card__quota">
-                <span><strong>${escapeHtml(plan.quotaRequests)}</strong></span>
-                <span>${escapeHtml(plan.rateLimit)}</span>
               </div>
 
               <ul class="plan-features">
@@ -302,7 +326,7 @@
             </div>
 
             <button type="button" class="btn ${btnClass} btn--full btn--lg" data-open-payment="${plan.id}">
-              Pagar y Activar Plan ${escapeHtml(plan.name)}
+              Contratar Plan ${escapeHtml(plan.name)}
             </button>
           </article>
         `;
@@ -638,6 +662,7 @@
 
   function openPaymentModal(planId) {
     const select = document.getElementById("payPlanSelect");
+    const tierSelect = document.getElementById("payMessageTierSelect");
     const stepForm = document.getElementById("paymentStepForm");
     const stepSuccess = document.getElementById("paymentStepSuccess");
 
@@ -646,6 +671,7 @@
       stepSuccess.hidden = true;
     }
     if (select && planId) select.value = planId;
+    if (tierSelect) tierSelect.value = String(state.selectedMessageTier || 1500);
 
     const payDateInput = document.getElementById("payDate");
     if (payDateInput && !payDateInput.value) {
@@ -658,15 +684,23 @@
 
   function updateCheckoutSummary() {
     const select = document.getElementById("payPlanSelect");
+    const tierSelect = document.getElementById("payMessageTierSelect");
     const plan = getPlanById(select ? select.value : "pro");
-    const priceUsd = getPlanPriceUsd(plan);
+    const tier = Number((tierSelect && tierSelect.value) || state.selectedMessageTier || 1500);
+    const setupUsd = getPlanSetupUsd(plan);
+    const monthlyUsd = getPlanPriceUsd(plan, tier);
+    const totalInitialUsd = setupUsd + monthlyUsd;
     const summaryEl = document.getElementById("pmAmountSummary");
     const copyBsBtn = document.getElementById("copyBsAmountBtn");
     const rateHintEl = document.getElementById("pmRateHint");
 
-    if (summaryEl) summaryEl.textContent = `$${priceUsd} USD · Bs. ${formatBs(priceUsd)}`;
-    if (copyBsBtn) copyBsBtn.dataset.bsPlain = (priceUsd * state.exchangeRateBs).toFixed(2);
-    if (rateHintEl) rateHintEl.textContent = `Tasa BCV: ${formatRate(state.exchangeRateBs)} Bs/USD`;
+    if (summaryEl) {
+      summaryEl.textContent = `$${totalInitialUsd} USD ($${setupUsd} base + $${monthlyUsd}/mes) · Bs. ${formatBs(totalInitialUsd)}`;
+    }
+    if (copyBsBtn) copyBsBtn.dataset.bsPlain = (totalInitialUsd * state.exchangeRateBs).toFixed(2);
+    if (rateHintEl) {
+      rateHintEl.textContent = `Tasa BCV: ${formatRate(state.exchangeRateBs)} Bs/USD · Paquete ${tier.toLocaleString("es-VE")} msgs/mes`;
+    }
   }
 
   async function fetchLiveBcvRate() {
@@ -709,9 +743,11 @@
     const paymentDate = document.getElementById("payDate").value;
 
     const plan = getPlanById(planId);
+    const tierSelect = document.getElementById("payMessageTierSelect");
+    const messageLimit = Number((tierSelect && tierSelect.value) || state.selectedMessageTier || 1500);
     const prismaPlanEnum = plan.apiPlanEnum || (plan.id === "estandar" ? "LITE" : "PRO");
     const clientBotPlan = plan.clientBotPlan || plan.id.toUpperCase();
-    const amountUsd = getPlanPriceUsd(plan);
+    const amountUsd = getPlanSetupUsd(plan) + getPlanPriceUsd(plan, messageLimit);
     const amountBs = Number((amountUsd * state.exchangeRateBs).toFixed(2));
     const submitBtn = document.getElementById("confirmPaymentBtn");
 
@@ -816,6 +852,7 @@
         },
         body: JSON.stringify({
           planTier: clientBotPlan,
+          messageLimit,
           reference,
           originBank,
           amountUsd
@@ -2136,6 +2173,29 @@ console.log(data.response, data.conversation_id);`;
     bindEvents();
     initScrollReveal();
     fetchLiveBcvRate();
+
+    // Selector de paquete de mensajes (500 / 1500 / 15000) en planes.html
+    document.querySelectorAll("[data-msg-tier]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedMessageTier = Number(btn.getAttribute("data-msg-tier")) || 1500;
+        renderPlans();
+        updateCheckoutSummary();
+      });
+    });
+
+    document.querySelectorAll("[data-tier-row]").forEach((li) => {
+      li.addEventListener("click", () => {
+        state.selectedMessageTier = Number(li.getAttribute("data-tier-row")) || 1500;
+        renderPlans();
+        updateCheckoutSummary();
+      });
+    });
+
+    onId("payMessageTierSelect", "change", () => {
+      const sel = document.getElementById("payMessageTierSelect");
+      if (sel) state.selectedMessageTier = Number(sel.value) || 1500;
+      updateCheckoutSummary();
+    });
 
     window.addEventListener("sinkroo:langchange", () => {
       renderPlans();

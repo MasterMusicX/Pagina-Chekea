@@ -32,8 +32,7 @@
     { key: "inicio", href: "index.html", label: "Inicio" },
     { key: "chatbot", href: "chatbot.html", label: "Max IA" },
     { key: "planes", href: "planes.html", label: "Planes" },
-    { key: "api-studio", href: "api-studio.html", label: "API Studio" },
-    { key: "fundadores", href: "fundadores.html", label: "Fundadores" }
+    { key: "api-studio", href: "api-studio.html", label: "API Studio" }
   ];
 
   const PRIVATE_NAV_ITEMS = [
@@ -195,7 +194,6 @@
                 <a href="chatbot.html">Max IA</a>
                 <a href="planes.html">Planes y Precios</a>
                 <a href="api-studio.html">API Studio</a>
-                <a href="fundadores.html">Equipo Fundador</a>
               </div>
               <div>
                 <h4>Atención y Cuenta</h4>
@@ -340,20 +338,29 @@
                     <div class="field-light">
                       <label for="payPlanSelect">Plan seleccionado</label>
                       <select id="payPlanSelect" required>
-                        <option value="estandar">Plan Estándar</option>
-                        <option value="pro" selected>Plan Pro (Más popular)</option>
-                        <option value="gold">Plan Gold (Empresarial)</option>
+                        <option value="estandar">Plan Estándar ($35 base)</option>
+                        <option value="pro" selected>Plan Pro ($60 base · Popular)</option>
+                        <option value="gold">Plan Gold ($120 base · Empresarial)</option>
                       </select>
                     </div>
                     <div class="field-light">
-                      <label for="payBusinessType">Rubro del negocio</label>
-                      <select id="payBusinessType" required>
-                        <option value="RETAIL">Comercio / Retail</option>
-                        <option value="PHARMACY">Farmacia / Salud</option>
-                        <option value="TECH">Tecnología / Electrónica</option>
-                        <option value="HARDWARE">Ferretería / Repuestos</option>
+                      <label for="payMessageTierSelect">Mensajes IA / mes</label>
+                      <select id="payMessageTierSelect" required>
+                        <option value="500">Hasta 500 mensajes/mes</option>
+                        <option value="1500" selected>Hasta 1.500 mensajes/mes</option>
+                        <option value="15000">Hasta 15.000 mensajes/mes</option>
                       </select>
                     </div>
+                  </div>
+
+                  <div class="field-light">
+                    <label for="payBusinessType">Rubro del negocio</label>
+                    <select id="payBusinessType" required>
+                      <option value="RETAIL">Comercio / Retail</option>
+                      <option value="PHARMACY">Farmacia / Salud</option>
+                      <option value="TECH">Tecnología / Electrónica</option>
+                      <option value="HARDWARE">Ferretería / Repuestos</option>
+                    </select>
                   </div>
 
                   <div class="form-row-2">

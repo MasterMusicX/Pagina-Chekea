@@ -48,6 +48,34 @@
 
     <section class="section section--tinted dash-content">
       <div class="container">
+        <!-- BANNER DE BLOQUEO POR VENCIMIENTO DE DEMO 7 DÍAS -->
+        <div class="trial-lock-banner" id="dashTrialLockBanner" hidden>
+          <div>
+            <strong>Tu demo gratuita de 7 días ha finalizado</strong>
+            <p>Conservamos todo tu inventario y configuración. Activa tu Plan Estándar, Pro o Gold para desbloquear el bot y el panel al instante.</p>
+          </div>
+          <button type="button" class="btn btn--primary btn--sm" data-open-payment="pro">Activar Plan y Desbloquear</button>
+        </div>
+
+        <!-- CONTADOR DE MENSAJES IA DEL PLAN + REPORTE SEMANAL -->
+        <div class="quota-card" id="dashQuotaCard">
+          <div class="quota-card__top">
+            <div>
+              <span class="card-kicker">Consumo de Mensajes IA del Plan</span>
+              <h2 id="dashQuotaHeadline">0 / 500 mensajes utilizados</h2>
+              <p id="dashQuotaSub">Restan 500 mensajes disponibles · Recibirás un reporte semanal automático en tu correo.</p>
+            </div>
+            <div class="quota-card__actions">
+              <span class="dash-pill dash-pill--pay-light" id="dashTrialCountdownPill" hidden>Demo: 7 días restantes</span>
+              <button type="button" class="btn btn--secondary btn--xs" id="dashSendWeeklyReportBtn">Enviar reporte semanal a mi correo</button>
+              <button type="button" class="btn btn--primary btn--xs" id="dashQuotaUpgradeBtn" data-open-payment="pro">Ampliar mensajes</button>
+            </div>
+          </div>
+          <div class="quota-bar">
+            <div class="quota-bar__fill" id="dashQuotaBarFill" style="width:0%"></div>
+          </div>
+        </div>
+
         <!-- FILA 1: KPIs -->
         <div class="dash-kpis">
           <div class="dash-kpi-card">

@@ -85,31 +85,31 @@ window.SINKROO_CONFIG = window.CHEKEA_CONFIG = {
     }
   ],
 
-  // Planes reales de Ckekea (Estándar, Pro y Gold)
-  // Nota técnica: Prisma `enum PlanType` usa `LITE | PRO` en standalone-chatbot-api.ts,
-  // mientras client-sales-bot.ts usa `ESTANDAR | PRO | GOLD`. Aquí mapeamos ambos exactamente.
+  // Planes reales de SINKR∞ (Costo base único + Plan mensual según mensajes IA + Demo gratis 7 días)
   plans: [
     {
       id: "estandar",
       apiPlanEnum: "LITE",
       clientBotPlan: "ESTANDAR",
       name: "Estándar",
-      badge: "Esencial",
-      tagline: "Bot IA 24/7 en WhatsApp + SINKR∞ App para catálogo, pedidos y alertas.",
+      badge: "Chatbot Base",
+      tagline: "Chatbot Inteligente Base para atender clientes 24/7 en WhatsApp.",
       idealFor: "Comercios y emprendimientos que desean dejar de perder ventas por demoras en WhatsApp.",
-      priceUsdMonthly: 19,
+      setupUsd: 35,
+      priceUsdMonthly: 15,
+      tiers: { 500: 15, 1500: 25, 15000: 45 },
       apiPrefix: "sk_live_std_",
-      quotaRequests: "15,000 req / mes",
-      rateLimit: "30 req / min",
+      quotaRequests: "500 a 15,000 msgs / mes",
+      rateLimit: "Doble IA + Respaldo",
       maxKeys: 1,
       accent: "blue",
       featured: false,
       features: [
-        "Asistente virtual IA activo 24/7 en WhatsApp para atender a tus clientes",
-        "Panel web SINKR∞ App para catálogo, precios, stock y alertas de pedidos en vivo",
-        "Recepción de comprobantes de Pago Móvil con alertas instantáneas en pantalla",
-        "Reporte PDF de Cierre Semanal de ventas y movimientos",
-        "1 llave API dedicada + soporte directo"
+        "Atención 24/7 con respuestas de IA",
+        "Catálogo automático y toma de pedidos",
+        "Carga de inventario por Excel, PDF, CSV o JSON",
+        "Reporte semanal automático de mensajes al correo",
+        "Demo gratis de 7 días al crear tu cuenta"
       ]
     },
     {
@@ -117,22 +117,24 @@ window.SINKROO_CONFIG = window.CHEKEA_CONFIG = {
       apiPlanEnum: "PRO",
       clientBotPlan: "PRO",
       name: "Pro",
-      badge: "Más popular",
-      tagline: "Todo el Plan Estándar + validación bancaria automática anti-fraude.",
-      idealFor: "Negocios con alto flujo de Pago Móvil que necesitan cobros seguros y automáticos.",
-      priceUsdMonthly: 49,
+      badge: "Popular",
+      tagline: "Chatbot + API Bancaria para validación automática de pagos.",
+      idealFor: "Negocios y farmacias con alto flujo de Pago Móvil que necesitan cobros seguros y automáticos.",
+      setupUsd: 60,
+      priceUsdMonthly: 29,
+      tiers: { 500: 29, 1500: 39, 15000: 65 },
       apiPrefix: "sk_live_pro_",
-      quotaRequests: "150,000 req / mes",
-      rateLimit: "180 req / min",
+      quotaRequests: "500 a 15,000 msgs / mes",
+      rateLimit: "Alta Concurrencia IA",
       maxKeys: 5,
       accent: "indigo",
       featured: true,
       features: [
-        "Todo lo incluido en el Plan Estándar (Bot IA 24/7 + SINKR∞ App + PDF Semanal)",
-        "Validación automática de Pago Móvil en segundos contra el banco",
-        "Elimina capturas falsas editadas y ahorra tiempo en caja",
-        "Lectura inteligente de fotos de récipes y comprobantes + carga rápida de inventario",
-        "Hasta 5 llaves API + historial de conversaciones con clientes"
+        "Todo lo del Plan Estándar",
+        "Validación de pagos automática (API Bancaria)",
+        "Notificación instantánea de transferencias",
+        "Control de inventario en vivo en SINKR∞ App",
+        "Doble motor IA (OpenRouter + Google Gemini) anti-caídas"
       ]
     },
     {
@@ -141,21 +143,23 @@ window.SINKROO_CONFIG = window.CHEKEA_CONFIG = {
       clientBotPlan: "GOLD",
       name: "Gold",
       badge: "Empresarial",
-      tagline: "Bot IA + validación bancaria + enlace directo con tu sistema administrativo.",
-      idealFor: "Empresas consolidadas y multi-sucursal que operan con Saint, Profit Plus, A2, Valery o Premium Soft.",
-      priceUsdMonthly: 119,
+      tagline: "Chatbot + API Bancaria + Facturación y sincronización ERP.",
+      idealFor: "Empresas consolidadas y multi-sucursal con Saint, Profit Plus, A2, Valery o Premium Soft.",
+      setupUsd: 120,
+      priceUsdMonthly: 49,
+      tiers: { 500: 49, 1500: 59, 15000: 89 },
       apiPrefix: "sk_live_gld_",
-      quotaRequests: "1,000,000 req / mes",
-      rateLimit: "1,000 req / min",
+      quotaRequests: "500 a 15,000 msgs / mes",
+      rateLimit: "Prioridad Empresarial",
       maxKeys: "Ilimitadas",
       accent: "gold",
       featured: false,
       features: [
-        "Todo lo del Plan Pro (Bot IA 24/7 + SINKR∞ App + validación bancaria anti-fraude)",
-        "Conexión directa con Saint, Profit Plus, A2, Valery y Premium Soft",
-        "Sincronización automática de inventario multi-sucursal, precios y facturación",
-        "Cierre semanal en PDF enviado automáticamente al WhatsApp del dueño",
-        "Llaves API ilimitadas + acompañamiento técnico personalizado"
+        "Todo lo del Plan PRO",
+        "Integración con sistema de facturación",
+        "Sincronización ERP (Saint, Profit Plus, A2, Valery, Premium Soft)",
+        "Soporte y ajustes prioritarios",
+        "Llaves API ilimitadas + servidor dedicado"
       ]
     }
   ],

@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="description" content="Planes Estándar, Pro y Gold de SINKR∞ con Bot Max IA 24/7, SINKR∞ App, validación automática de Pago Móvil e integración ERP." />
+  <meta name="description" content="Planes Estándar, Pro y Gold de SINKR∞: costo base del bot + paquetes mensuales de 500, 1.500 y 15.000 mensajes de IA + Demo gratis de 7 días." />
   <title>Planes Estándar, Pro y Gold — SINKR∞</title>
   <link rel="icon" type="image/svg+xml" href="assets/sinkroo-icon.svg" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-page="planes">
@@ -20,31 +20,172 @@
       <div class="container">
         <div class="eyebrow reveal">
           <span class="eyebrow__dot"></span>
-          Tasa BCV en tiempo real · Pago Móvil Venezuela · Activación inmediata
+          Demo gratis 7 días · Tasa BCV en tiempo real · Doble motor IA anti-caídas
         </div>
-        <h1 class="page-hero__title reveal">Elige el plan ideal<br /><span class="text-gradient">para escalar tus ventas.</span></h1>
+        <h1 class="page-hero__title reveal">Estructura de costos<br /><span class="text-gradient">y planes SINKR∞.</span></h1>
         <p class="page-hero__subtitle reveal">
-          Desde comercios que quieren automatizar WhatsApp con <strong>SINKR∞ App</strong> hasta cadenas multi-sucursal conectadas con <strong>Saint, Profit Plus, A2, Valery o Premium Soft</strong>.
+          Pago único de instalación del bot más una mensualidad flexible según tu volumen real de mensajes con IA. Empieza hoy con <strong>7 días de prueba gratis</strong>.
         </p>
 
         <div class="billing-bar billing-bar--dark reveal">
-          <div class="segmented-control" role="group" aria-label="Frecuencia de facturación">
-            <button type="button" class="segmented-control__btn is-active" data-billing="monthly">Mensual</button>
-            <button type="button" class="segmented-control__btn" data-billing="annual">
-              Anual <span class="save-tag">-20%</span>
-            </button>
+          <div class="segmented-control" role="group" aria-label="Paquete mensual de mensajes IA">
+            <button type="button" class="segmented-control__btn" data-msg-tier="500">Hasta 500 msgs</button>
+            <button type="button" class="segmented-control__btn is-active" data-msg-tier="1500">Hasta 1.500 msgs</button>
+            <button type="button" class="segmented-control__btn" data-msg-tier="15000">Hasta 15.000 msgs</button>
           </div>
           <div class="rate-pill">
-            Tasa BCV hoy: <strong id="displayExchangeRate">922,56 Bs/USD</strong>
+            Tasa BCV hoy: <strong id="displayExchangeRate">926,36 Bs/USD</strong>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TARJETAS DE PLANES ESTÁNDAR, PRO Y GOLD -->
+    <!-- TARJETAS DE PLANES DIRECTAMENTE EDITABLES EN HTML -->
     <section class="section section--light" id="planes">
       <div class="container">
-        <div class="plans-grid" id="plansGrid"></div>
+        <div class="plans-grid" id="plansGrid" data-static-plans="1">
+          <!-- PLAN ESTÁNDAR -->
+          <article class="plan-card" data-plan-card="estandar" data-setup-usd="35" data-tier-500="15" data-tier-1500="25" data-tier-15000="45">
+            <div>
+              <span class="plan-card__badge">Chatbot Inteligente Base</span>
+              <h3 class="plan-card__name">Plan Estándar</h3>
+              <p class="plan-card__tagline">Ideal para comercios y emprendimientos que buscan atención automática 24/7 en WhatsApp.</p>
+
+              <div class="plan-setup-banner plan-setup-banner--std">
+                <span>Costo del bot (Precio base único)</span>
+                <strong>$35 USD</strong>
+              </div>
+
+              <div class="plan-tiers-box">
+                <div class="plan-tiers-box__title">+ Precio del Plan Mensual (según mensajes de IA)</div>
+                <ul class="plan-tier-list">
+                  <li data-tier-row="500"><span>Hasta 500 mensajes</span><strong>$15 USD/mes</strong></li>
+                  <li data-tier-row="1500" class="is-selected"><span>Hasta 1.500 mensajes</span><strong>$25 USD/mes</strong></li>
+                  <li data-tier-row="15000"><span>Hasta 15.000 mensajes</span><strong>$45 USD/mes</strong></li>
+                </ul>
+              </div>
+
+              <div class="plan-card__price-box">
+                <div class="plan-card__price">
+                  <strong data-plan-monthly-usd>$25</strong>
+                  <span>USD / mes (+ $35 base)</span>
+                </div>
+                <div class="plan-card__bs" data-plan-bs>≈ Bs. 23.159,00/mes · Inicio total $60 USD</div>
+              </div>
+
+              <ul class="plan-features">
+                <li>Atención 24/7 con respuestas de IA</li>
+                <li>Catálogo automático y carga por Excel / PDF / CSV</li>
+                <li>Toma de pedidos al instante</li>
+                <li>Contador de mensajes + alerta y reporte semanal por correo</li>
+                <li>Demo gratis de 7 días al registrarte</li>
+              </ul>
+            </div>
+
+            <div class="plan-card__actions">
+              <button type="button" class="btn btn--secondary btn--full btn--lg" data-open-payment="estandar">
+                Contratar Plan Estándar
+              </button>
+              <a href="login.html#register" class="btn btn--ghost-dark btn--full btn--sm">Probar 7 días gratis ›</a>
+            </div>
+          </article>
+
+          <!-- PLAN PRO (POPULAR) -->
+          <article class="plan-card plan-card--featured" data-plan-card="pro" data-setup-usd="60" data-tier-500="29" data-tier-1500="39" data-tier-15000="65">
+            <div>
+              <span class="plan-card__badge">Popular · Chatbot + API Bancaria</span>
+              <h3 class="plan-card__name">Plan Pro</h3>
+              <p class="plan-card__tagline">Para negocios y farmacias con alto volumen que validan Pago Móvil en tiempo real sin capturas falsas.</p>
+
+              <div class="plan-setup-banner plan-setup-banner--pro">
+                <span>Costo del bot (Precio base único)</span>
+                <strong>$60 USD</strong>
+              </div>
+
+              <div class="plan-tiers-box">
+                <div class="plan-tiers-box__title">+ Precio del Plan Mensual (según mensajes de IA)</div>
+                <ul class="plan-tier-list">
+                  <li data-tier-row="500"><span>Hasta 500 mensajes</span><strong>$29 USD/mes</strong></li>
+                  <li data-tier-row="1500" class="is-selected"><span>Hasta 1.500 mensajes</span><strong>$39 USD/mes</strong></li>
+                  <li data-tier-row="15000"><span>Hasta 15.000 mensajes</span><strong>$65 USD/mes</strong></li>
+                </ul>
+              </div>
+
+              <div class="plan-card__price-box">
+                <div class="plan-card__price">
+                  <strong data-plan-monthly-usd>$39</strong>
+                  <span>USD / mes (+ $60 base)</span>
+                </div>
+                <div class="plan-card__bs" data-plan-bs>≈ Bs. 36.128,04/mes · Inicio total $99 USD</div>
+              </div>
+
+              <ul class="plan-features">
+                <li>Todo lo del Plan Estándar</li>
+                <li>Validación de pagos automática (API Bancaria)</li>
+                <li>Notificación instantánea de transferencias</li>
+                <li>Control de inventario en vivo en SINKR∞ App</li>
+                <li>Doble motor IA (OpenRouter + Google Gemini) anti-caídas</li>
+              </ul>
+            </div>
+
+            <div class="plan-card__actions">
+              <button type="button" class="btn btn--primary btn--full btn--lg" data-open-payment="pro">
+                Contratar Plan Pro
+              </button>
+              <a href="login.html#register" class="btn btn--glass btn--full btn--sm">Probar 7 días gratis ›</a>
+            </div>
+          </article>
+
+          <!-- PLAN GOLD -->
+          <article class="plan-card plan-card--gold" data-plan-card="gold" data-setup-usd="120" data-tier-500="49" data-tier-1500="59" data-tier-15000="89">
+            <div>
+              <span class="plan-card__badge">Empresarial · API + Facturación</span>
+              <h3 class="plan-card__name">Plan Gold</h3>
+              <p class="plan-card__tagline">Solución completa con integración ERP, facturación y capacidad masiva para cadenas y farmacias.</p>
+
+              <div class="plan-setup-banner plan-setup-banner--gold">
+                <span>Costo del bot (Precio base único)</span>
+                <strong>$120 USD</strong>
+              </div>
+
+              <div class="plan-tiers-box">
+                <div class="plan-tiers-box__title">+ Precio del Plan Mensual (según mensajes de IA)</div>
+                <ul class="plan-tier-list">
+                  <li data-tier-row="500"><span>Hasta 500 mensajes</span><strong>$49 USD/mes</strong></li>
+                  <li data-tier-row="1500" class="is-selected"><span>Hasta 1.500 mensajes</span><strong>$59 USD/mes</strong></li>
+                  <li data-tier-row="15000"><span>Hasta 15.000 mensajes</span><strong>$89 USD/mes</strong></li>
+                </ul>
+              </div>
+
+              <div class="plan-card__price-box">
+                <div class="plan-card__price">
+                  <strong data-plan-monthly-usd>$59</strong>
+                  <span>USD / mes (+ $120 base)</span>
+                </div>
+                <div class="plan-card__bs" data-plan-bs>≈ Bs. 54.655,24/mes · Inicio total $179 USD</div>
+              </div>
+
+              <ul class="plan-features">
+                <li>Todo lo del Plan PRO</li>
+                <li>Integración con sistema de facturación</li>
+                <li>Sincronización ERP (Saint, Profit Plus, A2, Valery, Premium Soft)</li>
+                <li>Soporte y ajustes prioritarios</li>
+                <li>Llaves API ilimitadas + servidor y respaldo incluidos</li>
+              </ul>
+            </div>
+
+            <div class="plan-card__actions">
+              <button type="button" class="btn btn--primary btn--full btn--lg" data-open-payment="gold">
+                Contratar Plan Gold
+              </button>
+              <a href="login.html#register" class="btn btn--ghost-dark btn--full btn--sm">Probar 7 días gratis ›</a>
+            </div>
+          </article>
+        </div>
+
+        <p class="plans-footnote reveal">
+          * El costo base del bot se paga una sola vez al iniciar, más el precio del plan mensual según el rango de mensajes elegido (servidor, doble motor IA y soporte incluidos). Al crear tu cuenta disfrutas de <strong>7 días de demo gratis</strong>.
+        </p>
 
         <!-- Matriz comparativa -->
         <div class="compare-wrap reveal">
@@ -61,46 +202,46 @@
               </thead>
               <tbody>
                 <tr>
-                  <td>Asistente IA 24/7 en WhatsApp (Max / Marca Blanca)</td>
+                  <td>Costo base del bot (pago único inicial)</td>
+                  <td><strong>$35 USD</strong></td>
+                  <td><strong>$60 USD</strong></td>
+                  <td><strong>$120 USD</strong></td>
+                </tr>
+                <tr>
+                  <td>Plan mensual (500 / 1.500 / 15.000 mensajes IA)</td>
+                  <td>$15 / $25 / $45</td>
+                  <td>$29 / $39 / $65</td>
+                  <td>$49 / $59 / $89</td>
+                </tr>
+                <tr>
+                  <td>Demo gratuita de 7 días + Contador de mensajes</td>
                   <td>✓ Incluido</td>
                   <td>✓ Incluido</td>
                   <td>✓ Incluido</td>
                 </tr>
                 <tr>
-                  <td>Panel web SINKR∞ App (catálogo, pedidos, stock y alertas)</td>
+                  <td>Alerta al correo al agotar cuota + Reporte semanal</td>
                   <td>✓ Incluido</td>
                   <td>✓ Incluido</td>
-                  <td>✓ Multi-sucursal</td>
+                  <td>✓ Incluido</td>
                 </tr>
                 <tr>
-                  <td>Reporte PDF de Cierre Semanal de Ventas</td>
-                  <td>✓ En panel web</td>
-                  <td>✓ Web + WhatsApp</td>
-                  <td>✓ Automático programado</td>
+                  <td>Doble motor IA anti-caídas (OpenRouter + Google Gemini)</td>
+                  <td>✓ Incluido</td>
+                  <td>✓ Alta concurrencia</td>
+                  <td>✓ Prioridad máxima</td>
                 </tr>
                 <tr>
-                  <td>Validación automática de Pago Móvil (anti-fraude)</td>
+                  <td>Validación automática de Pago Móvil (API Bancaria)</td>
                   <td>Validación en caja</td>
                   <td>✓ Automática en segundos</td>
                   <td>✓ Automática prioritaria</td>
                 </tr>
                 <tr>
-                  <td>Lectura inteligente de récipes y comprobantes</td>
-                  <td>Básica</td>
-                  <td>✓ Completa</td>
-                  <td>✓ Completa + Prioridad</td>
-                </tr>
-                <tr>
-                  <td>Conexión con sistemas administrativos (Saint, Profit, A2, Valery, Premium Soft)</td>
+                  <td>Integración con facturación y ERP (Saint, Profit, A2, Valery, Premium Soft)</td>
                   <td>—</td>
                   <td>Sincronización de stock</td>
                   <td>✓ Conexión completa</td>
-                </tr>
-                <tr>
-                  <td>Soporte y respaldo en la nube 24/7</td>
-                  <td>✓ Incluido</td>
-                  <td>✓ Prioritario</td>
-                  <td>✓ Dedicado</td>
                 </tr>
               </tbody>
             </table>
@@ -109,19 +250,19 @@
 
         <div class="specs-strip reveal">
           <div class="spec-item">
+            <span class="spec-item__label">Prueba Sin Riesgo</span>
+            <strong>7 días de demo gratis</strong>
+            <p>Crea tu cuenta, sube tu inventario en Excel/PDF y prueba el bot antes de pagar</p>
+          </div>
+          <div class="spec-item">
             <span class="spec-item__label">Tasa Oficial</span>
             <strong>Precio BCV actualizado</strong>
-            <p>El monto en bolívares se calcula automáticamente al contratar</p>
+            <p>El monto en bolívares se calcula automáticamente a tasa BCV del día</p>
           </div>
           <div class="spec-item">
-            <span class="spec-item__label">Activación Inmediata</span>
-            <strong>Acceso al instante</strong>
-            <p>Activa tu bot y tu panel desde <a href="login.html" style="color:var(--apple-blue);text-decoration:underline;">tu cuenta SINKR∞</a></p>
-          </div>
-          <div class="spec-item">
-            <span class="spec-item__label">Asesoría Directa</span>
-            <strong>Max en WhatsApp</strong>
-            <p>+58 416-6214410 · Diagnóstico gratuito</p>
+            <span class="spec-item__label">Alta Disponibilidad</span>
+            <strong>Doble IA + Respaldo</strong>
+            <p>OpenRouter + Google Gemini + caché de inventario para cientos de clientes a la vez</p>
           </div>
         </div>
       </div>
@@ -130,17 +271,17 @@
     <section class="section section--tinted">
       <div class="container">
         <div class="page-nav-strip reveal">
+          <a href="login.html#register" class="page-nav-card">
+            <span>Demo gratuita</span>
+            <strong>Activa tus 7 días gratis ahora ›</strong>
+          </a>
           <a href="chatbot.html" class="page-nav-card">
             <span>¿No sabes qué plan elegir?</span>
             <strong>Haz el Diagnóstico Rápido con Max ›</strong>
           </a>
           <a href="api-studio.html" class="page-nav-card">
-            <span>Arquitectura técnica</span>
-            <strong>Explorar API Studio y Endpoints ›</strong>
-          </a>
-          <a href="fundadores.html" class="page-nav-card">
-            <span>Respaldo humano</span>
-            <strong>Conoce a los Fundadores ›</strong>
+            <span>Integraciones</span>
+            <strong>Explorar API Studio y Llaves ›</strong>
           </a>
         </div>
       </div>
