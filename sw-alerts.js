@@ -1,5 +1,13 @@
 /**
- * SINKR∞ — Service Worker ligero para Notificaciones del Sistema (fuera de la página)
+ * ============================================================================
+ * SINKR∞ — SERVICE WORKER DE NOTIFICACIONES DEL SISTEMA (FUERA DE LA PÁGINA)
+ * ============================================================================
+ * Permite mostrar alertas nativas del sistema operativo (Windows, Linux, macOS
+ * y Android) cuando entra un nuevo Pago Móvil por validar, incluso si el usuario
+ * está en otra pestaña, Excel o WhatsApp Web.
+ *
+ * Al hacer clic sobre la notificación, enfoca automáticamente la pestaña del
+ * Dashboard (`dashboard.html`) para aprobar el pago y descontar el stock oficial.
  */
 self.addEventListener("install", () => {
   self.skipWaiting();

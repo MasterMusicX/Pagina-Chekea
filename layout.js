@@ -34,6 +34,10 @@
     { key: "planes", href: "planes.html", label: "Planes" },
     { key: "api-studio", href: "api-studio.html", label: "API Studio" }
   ];
+  // Si config.js -> brand.showFoundersInMenu es `true`, se muestra el botón de Fundadores en todo el sitio
+  if (BASE.brand && BASE.brand.showFoundersInMenu) {
+    PUBLIC_NAV_ITEMS.push({ key: "fundadores", href: "fundadores.html", label: "Fundadores" });
+  }
 
   const PRIVATE_NAV_ITEMS = [
     { key: "dashboard", href: "dashboard.html", label: "Dashboard Principal" }
@@ -194,6 +198,7 @@
                 <a href="chatbot.html">Max IA</a>
                 <a href="planes.html">Planes y Precios</a>
                 <a href="api-studio.html">API Studio</a>
+                ${BASE.brand && BASE.brand.showFoundersInMenu ? '<a href="fundadores.html">Equipo Fundador</a>' : ""}
               </div>
               <div>
                 <h4>Atención y Cuenta</h4>

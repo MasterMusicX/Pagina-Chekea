@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * CKEKEA — ADAPTADOR MODULAR DE APIs BANCARIAS VENEZUELA (PLUG & PLAY)
+ * SINKR∞ — ADAPTADOR MODULAR DE APIs BANCARIAS VENEZUELA (PLUG & PLAY)
  * ============================================================================
  * Deja lista la validación automática de Pago Móvil para cuando el banco
  * otorgue credenciales de producción:
@@ -12,7 +12,7 @@
  *   - Endpoint Bancario Personalizado (CUSTOM)
  *
  * Modos soportados:
- *   - MANUAL:    registra el pago como pendiente para validación humana.
+ *   - MANUAL:    registra el pago como pendiente para validación en Dashboard (alerta en vivo + descuento de stock).
  *   - SIMULATED: aprueba automáticamente referencias válidas (>= 6 dígitos) para pruebas.
  *   - BANK_API:  invoca la API bancaria real con firma HMAC/Bearer y concilia monto + referencia.
  */

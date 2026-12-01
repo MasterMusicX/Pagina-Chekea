@@ -13,7 +13,9 @@ window.SINKROO_CONFIG = window.CHEKEA_CONFIG = {
     tagline: "Automatización y verificación al momento.",
     email: "contacto@sinkroo.io",
     country: "Venezuela",
-    year: 2026
+    year: 2026,
+    // Interruptor de visibilidad: cambia a `true` para mostrar el botón "Fundadores" en menú y pie de página
+    showFoundersInMenu: false
   },
 
   // Datos oficiales del Bot Max en WhatsApp
