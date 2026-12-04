@@ -36,6 +36,8 @@ const fetch = require("node-fetch");
 const { Pool } = require("pg");
 const { BANK_PROVIDERS, maskSecret, verifyBankPayment } = require("./bankApi");
 const bncClient = require("./bncClient");
+const bncPush = require("./bncPush");
+const whatsappValidator = require("./whatsappValidator");
 const whatsappBot = require("./whatsappBot");
 const { generateResilientAiReply, getAiEngineStatus } = require("./aiEngine");
 const mailer = require("./mailer");
@@ -544,7 +546,9 @@ function sanitizeClient(row) {
   };
 }
 
-function sanitizeBankConfig(row) {
+function sanitizeBankConfig(row, tenantIdOverride) {
+  const effectiveTenantId = (row && row.tenant_id) || tenantIdOverride || null;
+  const pushEndpoints = bncPush.buildPushEndpointsSummary(process.env.APP_PUBLIC_URL, effectiveTenantId);
   if (!row) {
     return {
       provider: "BNC",
@@ -557,11 +561,18 @@ function sanitizeBankConfig(row) {
       accountNumber: process.env.BNC_ACCOUNT_NUMBER || "",
       accountPhone: process.env.PAYMENT_PHONE || "0424-6003606",
       accountRif: process.env.BNC_CLIENT_ID || process.env.PAYMENT_RIF || "V-31.091.406",
-      autoApprove: true
+      autoApprove: true,
+      ownerWhatsappPhones: process.env.OWNER_WHATSAPP_PHONES || "",
+      whatsappAutoNotify: true,
+      whatsappOnlyMode: false,
+      pushApiKeyMasked: maskSecret(process.env.BNC_PUSH_API_KEY || ""),
+      hasPushApiKey: Boolean(process.env.BNC_PUSH_API_KEY),
+      pushEndpoints
     };
   }
   return {
     id: row.id,
+    tenantId: row.tenant_id || null,
     scope: row.scope,
     provider: row.provider,
     verificationMode: row.verification_mode,
@@ -574,6 +585,12 @@ function sanitizeBankConfig(row) {
     accountPhone: row.account_phone || "",
     accountRif: row.account_rif || "",
     autoApprove: row.auto_approve !== false,
+    ownerWhatsappPhones: row.owner_whatsapp_phones || "",
+    whatsappAutoNotify: row.whatsapp_auto_notify !== false,
+    whatsappOnlyMode: Boolean(row.whatsapp_only_mode),
+    pushApiKeyMasked: maskSecret(row.push_api_key || process.env.BNC_PUSH_API_KEY || ""),
+    hasPushApiKey: Boolean(row.push_api_key || process.env.BNC_PUSH_API_KEY),
+    pushEndpoints,
     updatedAt: row.updated_at
   };
 }
@@ -749,10 +766,50 @@ async function ensureSchemaAndSeed() {
       account_number    TEXT,
       account_phone     TEXT,
       account_rif       TEXT,
-      auto_approve      BOOLEAN NOT NULL DEFAULT TRUE,
-      updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      auto_approve          BOOLEAN NOT NULL DEFAULT TRUE,
+      owner_whatsapp_phones TEXT,
+      push_api_key          TEXT,
+      whatsapp_auto_notify  BOOLEAN NOT NULL DEFAULT TRUE,
+      whatsapp_only_mode    BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS account_number TEXT;
+    ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS owner_whatsapp_phones TEXT;
+    ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS push_api_key TEXT;
+    ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS whatsapp_auto_notify BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS whatsapp_only_mode BOOLEAN NOT NULL DEFAULT FALSE;
+
+    CREATE TABLE IF NOT EXISTS bnc_push_notifications (
+      id                     TEXT PRIMARY KEY,
+      dedup_key              TEXT UNIQUE NOT NULL,
+      environment            TEXT NOT NULL DEFAULT 'PROD',
+      tenant_id              TEXT REFERENCES tenants(id) ON DELETE SET NULL,
+      payment_type           TEXT NOT NULL,
+      origin_bank_reference  TEXT,
+      destiny_bank_reference TEXT,
+      origin_bank_code       TEXT,
+      tx_date                TEXT,
+      tx_hour                TEXT,
+      currency_code          TEXT,
+      amount                 NUMERIC(16,2) NOT NULL DEFAULT 0,
+      commerce_id            TEXT,
+      commerce_phone         TEXT,
+      client_phone           TEXT,
+      client_id              TEXT,
+      concept                TEXT,
+      debtor_account         TEXT,
+      debtor_id              TEXT,
+      creditor_account       TEXT,
+      auth_method            TEXT,
+      process_status         TEXT NOT NULL DEFAULT 'RECEIVED',
+      matched_payment_id     TEXT,
+      matched_note           TEXT,
+      raw_payload            JSONB,
+      received_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      processed_at           TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_bnc_push_env_tenant_date ON bnc_push_notifications(environment, tenant_id, received_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bnc_push_origin_ref ON bnc_push_notifications(origin_bank_reference);
 
     CREATE TABLE IF NOT EXISTS pending_payments (
       id             TEXT PRIMARY KEY,
@@ -1020,20 +1077,74 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
 
     const bankCfg = await resolveEffectiveBankConfig(tenantId).catch(() => null);
     const bankMode = String((bankCfg && bankCfg.verification_mode) || "MANUAL").toUpperCase();
+    const payerPhoneClean = phoneMatch ? phoneMatch[1] : "";
+
+    // Paso 1: Verificación instantánea contra BNC NotificationPush V2.0 (si el banco ya empujó el pago)
+    const pushHit = await bncPush
+      .findUnusedBncPushMatch(pool, tenantId, detectedPayment.reference, totalBs, payerPhoneClean)
+      .catch(() => null);
+
+    if (pushHit && (!bankCfg || bankCfg.auto_approve !== false)) {
+      const autoAlert = await createPendingPaymentAlert(tenantId, {
+        customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
+        customerPhone: payerPhoneClean,
+        productId: prod ? prod.id : null,
+        productName: prod ? prod.name : "Pedido verificado",
+        sku: prod ? prod.sku : "",
+        quantity: detectedPayment.quantity,
+        amountUsd: totalUsd,
+        amountBs: Number(pushHit.amount || totalBs),
+        reference: detectedPayment.reference,
+        originBank: `BNC Push (${pushHit.origin_bank_code || "0191"})`,
+        receiptNote: `Conciliado vía BNC NotificationPush V2.0 (${pushHit.payment_type})`
+      });
+      const approved = await approvePendingPaymentAtomic(tenantId, autoAlert.id, "AUTO:BNC_PUSH_V2");
+      await pool
+        .query(
+          `UPDATE bnc_push_notifications
+           SET process_status = 'MATCHED_AUTO', matched_payment_id = $1, matched_note = $2, processed_at = NOW()
+           WHERE id = $3`,
+          [autoAlert.id, `Pedido ${autoAlert.orderCode}`, pushHit.id]
+        )
+        .catch(() => {});
+
+      whatsappValidator
+        .notifyBusinessOwnersViaWhatsApp(
+          pool,
+          whatsappBot,
+          tenantId,
+          [
+            `*PAGO AUTO-VERIFICADO (BNC Push V2.0)*`,
+            `Pedido: *${autoAlert.orderCode}* · Ref *#${detectedPayment.reference}*`,
+            `Monto: *Bs ${Number(pushHit.amount || totalBs).toFixed(2)}*`,
+            `Producto: ${detectedPayment.quantity}x ${autoAlert.productName}`,
+            `Stock oficial: ${approved.stockDeducted ? `Descontado (restan ${approved.remainingStock})` : "Actualizado"}`
+          ].join("\n")
+        )
+        .catch(() => {});
+
+      recordUsage(tenantId, "BANK_VERIFY", "bot_bnc_push_auto", 0, Date.now() - started);
+      recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
+      return {
+        reply: `¡Pago confirmado al instante vía *BNC NotificationPush*! Ref *#${detectedPayment.reference}* (Bs ${Number(pushHit.amount || totalBs).toFixed(2)} · Pedido *${autoAlert.orderCode}* · ${detectedPayment.quantity}x ${autoAlert.productName}). Tu pedido ha sido liberado.`,
+        source: "Validación Instantánea BNC Push V2.0",
+        pendingPayment: approved.payment || autoAlert
+      };
+    }
 
     if (bankCfg && (bankMode === "BANK_API" || bankMode === "SIMULATED") && bankCfg.auto_approve !== false) {
       const bankCheck = await verifyBankPayment(bankCfg, {
         reference: detectedPayment.reference,
         amountUsd: totalUsd,
         amountBs: totalBs,
-        payerPhone: phoneMatch ? phoneMatch[1] : ""
+        payerPhone: payerPhoneClean
       });
       recordUsage(tenantId, "BANK_VERIFY", "bot_auto_verify", 0, Date.now() - started);
 
       if (bankCheck.verified) {
         const autoAlert = await createPendingPaymentAlert(tenantId, {
           customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
-          customerPhone: phoneMatch ? phoneMatch[1] : "",
+          customerPhone: payerPhoneClean,
           productId: prod ? prod.id : null,
           productName: prod ? prod.name : "Pedido verificado",
           sku: prod ? prod.sku : "",
@@ -1045,37 +1156,21 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
           receiptNote: bankCheck.message
         });
 
-        // Aprobar automáticamente y descontar stock oficial en transacción
-        const db = await pool.connect();
-        try {
-          await db.query("BEGIN");
-          let stockDeducted = false;
-          if (prod && prod.id) {
-            const st = await db.query(
-              `SELECT id, quantity FROM stocks WHERE product_id = $1 ORDER BY quantity DESC LIMIT 1 FOR UPDATE`,
-              [prod.id]
-            );
-            if (st.rows.length) {
-              const nextQty = Math.max(0, Number(st.rows[0].quantity || 0) - detectedPayment.quantity);
-              await db.query(`UPDATE stocks SET quantity = $1, updated_at = NOW() WHERE id = $2`, [nextQty, st.rows[0].id]);
-              stockDeducted = true;
-            }
-          }
-          const upd = await db.query(
-            `UPDATE pending_payments SET status = 'APPROVED', stock_deducted = $1, validated_by = $2, validated_at = NOW()
-             WHERE id = $3 RETURNING *`,
-            [stockDeducted, `AUTO:${bankCheck.provider}`, autoAlert.id]
-          );
-          await db.query("COMMIT");
-          invalidateTenantInventoryCache(tenantId);
-          if (upd.rows.length) {
-            broadcastPaymentEvent(tenantId, "payment_updated", sanitizePendingPayment(upd.rows[0]));
-          }
-        } catch {
-          await db.query("ROLLBACK").catch(() => {});
-        } finally {
-          db.release();
-        }
+        const approved = await approvePendingPaymentAtomic(tenantId, autoAlert.id, `AUTO:${bankCheck.provider}`);
+        whatsappValidator
+          .notifyBusinessOwnersViaWhatsApp(
+            pool,
+            whatsappBot,
+            tenantId,
+            [
+              `*PAGO AUTO-VERIFICADO (${bankCheck.provider})*`,
+              `Pedido: *${autoAlert.orderCode}* · Ref *#${detectedPayment.reference}*`,
+              `Monto: *Bs ${Number(totalBs).toFixed(2)}* ($${Number(totalUsd).toFixed(2)})`,
+              `Producto: ${detectedPayment.quantity}x ${autoAlert.productName}`,
+              `Stock oficial: ${approved.stockDeducted ? `Descontado (restan ${approved.remainingStock})` : "Actualizado"}`
+            ].join("\n")
+          )
+          .catch(() => {});
 
         recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
         return {
@@ -1088,7 +1183,7 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
 
     const createdAlert = await createPendingPaymentAlert(tenantId, {
       customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
-      customerPhone: phoneMatch ? phoneMatch[1] : "",
+      customerPhone: payerPhoneClean,
       productId: prod ? prod.id : null,
       productName: prod ? prod.name : "Pedido por confirmar",
       sku: prod ? prod.sku : "",
@@ -1099,10 +1194,32 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
       originBank: "Pago Móvil",
       receiptNote: String(message).slice(0, 220)
     });
+
+    // Notificar al dueño/cajeros por WhatsApp para que puedan validar SIN entrar a la web ni al dashboard
+    whatsappValidator
+      .notifyBusinessOwnersViaWhatsApp(
+        pool,
+        whatsappBot,
+        tenantId,
+        [
+          `*NUEVO PAGO POR VALIDAR (${clientRow.business_name || "SINKR∞"})*`,
+          `Pedido: *${createdAlert.orderCode}* · Ref: *#${createdAlert.reference}*`,
+          `Cliente: ${createdAlert.customerName}${createdAlert.customerPhone ? ` (${createdAlert.customerPhone})` : ""}`,
+          `Producto: ${createdAlert.quantity}x ${createdAlert.productName}`,
+          `Monto: *Bs ${Number(createdAlert.amountBs).toFixed(2)}* ($${Number(createdAlert.amountUsd).toFixed(2)})`,
+          ``,
+          `Responde directo aquí (sin abrir la web):`,
+          `• *aprobar ${createdAlert.orderCode}*`,
+          `• *rechazar ${createdAlert.orderCode}*`,
+          `• *validar ${createdAlert.reference} ${Number(createdAlert.amountBs).toFixed(2)}*`
+        ].join("\n")
+      )
+      .catch(() => {});
+
     recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
     return {
       reply: `¡Gracias! Recibimos tu referencia *#${createdAlert.reference}* (Pedido *${createdAlert.orderCode}* · ${createdAlert.quantity}x ${createdAlert.productName}). Enviamos una alerta inmediata a caja para validar tu pago y liberar tu stock en instantes.`,
-      source: "Alerta Pago Móvil -> Dashboard",
+      source: "Alerta Pago Móvil -> WhatsApp + Dashboard",
       pendingPayment: createdAlert
     };
   }
@@ -1117,10 +1234,25 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
   };
 }
 
-// Conectar mensajes entrantes del WhatsApp Bot embebido a Neon + IA
+// Conectar mensajes entrantes del WhatsApp Bot embebido a Neon + Validador Sin Dashboard + IA
 whatsappBot.setMessageHandler(async ({ phone, customerName, text }) => {
   if (!pool || !dbReady || !text) return null;
-  // Usa la cuenta activa con inventario o el Superadmin principal
+
+  // 1) Comandos directos de caja/validación para dueños autorizados (funciona SIN abrir la web ni el dashboard)
+  const ownerReply = await whatsappValidator.tryHandleOwnerWhatsAppCommand(
+    {
+      pool,
+      whatsappBot,
+      getLiveBcvRate,
+      approvePendingPaymentAtomic,
+      rejectPendingPaymentAtomic,
+      recordUsage
+    },
+    { phone, text }
+  );
+  if (ownerReply) return ownerReply;
+
+  // 2) Flujo normal de atención a clientes
   const res = await pool.query(
     `SELECT * FROM web_clients
      WHERE is_active = true
@@ -1464,68 +1596,112 @@ app.get("/api/bank/providers", (_req, res) => res.json({ success: true, provider
 app.get("/api/bank/config", requireAuth, async (req, res) => {
   try {
     const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
-    res.json({ success: true, config: sanitizeBankConfig(cfg), providers: BANK_PROVIDERS });
+    res.json({ success: true, config: sanitizeBankConfig(cfg, req.client.tenant_id), providers: BANK_PROVIDERS });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
+async function upsertBankConfigRow(scope, tenantId, body) {
+  const {
+    provider = "BNC",
+    verificationMode = "MANUAL",
+    apiBaseUrl = "",
+    apiKey,
+    clientSecret,
+    merchantId = "",
+    accountNumber = "",
+    accountPhone = "",
+    accountRif = "",
+    autoApprove = true,
+    ownerWhatsappPhones,
+    whatsappAutoNotify = true,
+    whatsappOnlyMode = false,
+    pushApiKey
+  } = body || {};
+
+  const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "BNC";
+  const safeMode = ["MANUAL", "BANK_API", "SIMULATED"].includes(String(verificationMode).toUpperCase())
+    ? String(verificationMode).toUpperCase()
+    : "MANUAL";
+  const cleanAccountNum = String(accountNumber || merchantId || "").replace(/\D/g, "");
+  const cleanOwnerPhones = ownerWhatsappPhones !== undefined ? String(ownerWhatsappPhones || "").trim() : null;
+  const cleanPushKey = pushApiKey ? String(pushApiKey).trim() : "";
+
+  const existing =
+    scope === "GLOBAL"
+      ? await pool.query(`SELECT * FROM bank_integrations WHERE scope = 'GLOBAL' LIMIT 1`)
+      : await pool.query(`SELECT * FROM bank_integrations WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+
+  if (existing.rows.length) {
+    const curr = existing.rows[0];
+    const nextPushKey = cleanPushKey || curr.push_api_key || bncPush.generatePushApiKey();
+    const nextOwnerPhones = cleanOwnerPhones !== null ? cleanOwnerPhones : curr.owner_whatsapp_phones || "";
+    const saved = await pool.query(
+      `UPDATE bank_integrations
+       SET provider = $1, verification_mode = $2, api_base_url = $3,
+           api_key = COALESCE(NULLIF($4, ''), api_key),
+           client_secret = COALESCE(NULLIF($5, ''), client_secret),
+           merchant_id = $6, account_number = $7, account_phone = $8, account_rif = $9,
+           auto_approve = $10, owner_whatsapp_phones = $11, push_api_key = $12,
+           whatsapp_auto_notify = $13, whatsapp_only_mode = $14, updated_at = NOW()
+       WHERE id = $15 RETURNING *`,
+      [
+        safeProvider,
+        safeMode,
+        String(apiBaseUrl).trim(),
+        apiKey ? String(apiKey).trim() : "",
+        clientSecret ? String(clientSecret).trim() : "",
+        String(merchantId).trim(),
+        cleanAccountNum,
+        String(accountPhone).trim(),
+        String(accountRif).trim(),
+        Boolean(autoApprove),
+        nextOwnerPhones,
+        nextPushKey,
+        whatsappAutoNotify !== false,
+        Boolean(whatsappOnlyMode),
+        curr.id
+      ]
+    );
+    return saved.rows[0];
+  }
+
+  const initialPushKey = cleanPushKey || bncPush.generatePushApiKey();
+  const saved = await pool.query(
+    `INSERT INTO bank_integrations
+      (id, tenant_id, scope, provider, verification_mode, api_base_url, api_key, client_secret,
+       merchant_id, account_number, account_phone, account_rif, auto_approve,
+       owner_whatsapp_phones, push_api_key, whatsapp_auto_notify, whatsapp_only_mode, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW()) RETURNING *`,
+    [
+      uuidv4(),
+      scope === "GLOBAL" ? null : tenantId,
+      scope,
+      safeProvider,
+      safeMode,
+      String(apiBaseUrl).trim(),
+      apiKey ? String(apiKey).trim() : null,
+      clientSecret ? String(clientSecret).trim() : null,
+      String(merchantId).trim(),
+      cleanAccountNum,
+      String(accountPhone).trim(),
+      String(accountRif).trim(),
+      Boolean(autoApprove),
+      cleanOwnerPhones || "",
+      initialPushKey,
+      whatsappAutoNotify !== false,
+      Boolean(whatsappOnlyMode)
+    ]
+  );
+  return saved.rows[0];
+}
+
 app.put("/api/bank/config", requireAuth, async (req, res) => {
   try {
-    const {
-      provider = "BNC",
-      verificationMode = "MANUAL",
-      apiBaseUrl = "",
-      apiKey,
-      clientSecret,
-      merchantId = "",
-      accountNumber = "",
-      accountPhone = "",
-      accountRif = "",
-      autoApprove = true
-    } = req.body || {};
-
-    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "BNC";
-    const safeMode = ["MANUAL", "BANK_API", "SIMULATED"].includes(String(verificationMode).toUpperCase())
-      ? String(verificationMode).toUpperCase()
-      : "MANUAL";
-    const cleanAccountNum = String(accountNumber || merchantId || "").replace(/\D/g, "");
-
-    const existing = await pool.query(`SELECT * FROM bank_integrations WHERE tenant_id = $1 LIMIT 1`, [req.client.tenant_id]);
-    let saved;
-    if (existing.rows.length) {
-      saved = await pool.query(
-        `UPDATE bank_integrations
-         SET provider = $1, verification_mode = $2, api_base_url = $3,
-             api_key = COALESCE(NULLIF($4, ''), api_key),
-             client_secret = COALESCE(NULLIF($5, ''), client_secret),
-             merchant_id = $6, account_number = $7, account_phone = $8, account_rif = $9,
-             auto_approve = $10, updated_at = NOW()
-         WHERE id = $11 RETURNING *`,
-        [
-          safeProvider, safeMode, String(apiBaseUrl).trim(),
-          apiKey ? String(apiKey).trim() : "",
-          clientSecret ? String(clientSecret).trim() : "",
-          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
-          Boolean(autoApprove), existing.rows[0].id
-        ]
-      );
-    } else {
-      saved = await pool.query(
-        `INSERT INTO bank_integrations
-          (id, tenant_id, scope, provider, verification_mode, api_base_url, api_key, client_secret,
-           merchant_id, account_number, account_phone, account_rif, auto_approve, updated_at)
-         VALUES ($1, $2, 'TENANT', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW()) RETURNING *`,
-        [
-          uuidv4(), req.client.tenant_id, safeProvider, safeMode, String(apiBaseUrl).trim(),
-          apiKey ? String(apiKey).trim() : null, clientSecret ? String(clientSecret).trim() : null,
-          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
-          Boolean(autoApprove)
-        ]
-      );
-    }
+    const savedRow = await upsertBankConfigRow("TENANT", req.client.tenant_id, req.body || {});
     recordUsage(req.client.tenant_id, "API_CALL", "/api/bank/config", 0, 0);
-    res.json({ success: true, config: sanitizeBankConfig(saved.rows[0]) });
+    res.json({ success: true, config: sanitizeBankConfig(savedRow, req.client.tenant_id) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1622,6 +1798,326 @@ app.post("/api/bnc/c2p", requireAuth, requireActiveSubscription, async (req, res
     res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// ============================================================================
+// 2.2 BNC NotificationPush V2.0 (CERTIFICACIÓN DEV + PROD, PING, AUTH DUAL Y COLA POST-200)
+// ============================================================================
+async function processBncPushNotificationAsync(rawBody, environment, authMethod, hintedTenantId) {
+  if (!pool || !dbReady) return;
+  const validation = bncPush.parseAndValidatePushPayload(rawBody, environment);
+  if (!validation.valid) {
+    console.warn(`[BNC Push ${environment}] Payload inválido descartado post-200:`, validation.reason);
+    return;
+  }
+
+  const d = validation.data;
+  const targetBiz = await bncPush.resolveTargetTenantForPush(pool, d, hintedTenantId).catch(() => null);
+  const tenantId = (targetBiz && targetBiz.tenant_id) || hintedTenantId || null;
+  const initialStatus = d.environment === "DEV" ? "DEV_LOGGED" : "STORED_AVAILABLE";
+
+  // Inserción idempotente con UNIQUE(dedup_key): bloquea cualquier duplicado por reintentos de BNC
+  const inserted = await pool.query(
+    `INSERT INTO bnc_push_notifications
+      (id, dedup_key, environment, tenant_id, payment_type, origin_bank_reference, destiny_bank_reference,
+       origin_bank_code, tx_date, tx_hour, currency_code, amount, commerce_id, commerce_phone,
+       client_phone, client_id, concept, debtor_account, debtor_id, creditor_account,
+       auth_method, process_status, raw_payload, received_at, processed_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,NOW(),NOW())
+     ON CONFLICT (dedup_key) DO NOTHING
+     RETURNING *`,
+    [
+      uuidv4(),
+      d.dedupKey,
+      d.environment,
+      tenantId,
+      d.paymentType,
+      d.originBankReference,
+      d.destinyBankReference,
+      d.originBankCode,
+      d.txDate,
+      d.txHour,
+      d.currencyCode,
+      d.amount,
+      d.commerceId,
+      d.commercePhone,
+      d.clientPhone,
+      d.clientId,
+      d.concept,
+      d.debtorAccount,
+      d.debtorId,
+      d.creditorAccount,
+      authMethod || "API_KEY",
+      initialStatus,
+      JSON.stringify(d.rawPayload)
+    ]
+  );
+
+  if (!inserted.rows.length) {
+    console.log(`[BNC Push ${d.environment}] Notificación duplicada ignorada de forma segura (Ref: ${d.originBankReference}).`);
+    return;
+  }
+
+  const pushRow = inserted.rows[0];
+  if (tenantId) {
+    recordUsage(tenantId, "BANK_VERIFY", `bnc_push_${d.environment.toLowerCase()}`, 0, 0);
+  }
+
+  // Regla obligatoria BNC: en DEV jamás se toca stock ni pedidos de producción
+  if (d.environment === "DEV") {
+    console.log(`[BNC Push DEV] Notificación de certificación registrada OK (${d.paymentType} · Ref ${d.originBankReference} · Bs ${d.amount}).`);
+    return;
+  }
+
+  // En PROD: conciliar automáticamente con cualquier pago PENDING que coincida en referencia o teléfono+monto
+  let matchedPending = null;
+  if (tenantId) {
+    const cleanRef = bncPush.normalizeDigits(d.originBankReference || d.destinyBankReference);
+    const last6 = cleanRef.slice(-6);
+    const pendRes = await pool.query(
+      `SELECT * FROM pending_payments
+       WHERE tenant_id = $1 AND status = 'PENDING'
+       ORDER BY created_at DESC LIMIT 20`,
+      [tenantId]
+    );
+    const pushPhone10 = bncPush.last10Digits(d.clientPhone);
+
+    for (const p of pendRes.rows) {
+      const pRef = bncPush.normalizeDigits(p.reference);
+      const refMatches =
+        (cleanRef && pRef && (pRef === cleanRef || (last6.length >= 6 && pRef.slice(-6) === last6)));
+      const pAmt = Number(p.amount_bs || 0);
+      const amtMatches = pAmt > 0 && Math.abs(pAmt - d.amount) / pAmt <= 0.02;
+      const phoneMatches = pushPhone10 && p.customer_phone && bncPush.last10Digits(p.customer_phone) === pushPhone10;
+
+      if (refMatches || (phoneMatches && amtMatches)) {
+        matchedPending = p;
+        break;
+      }
+    }
+  }
+
+  if (matchedPending) {
+    const approved = await approvePendingPaymentAtomic(tenantId, matchedPending.id, "AUTO:BNC_PUSH_V2");
+    if (approved.ok) {
+      await pool.query(
+        `UPDATE bnc_push_notifications
+         SET process_status = 'MATCHED_AUTO', matched_payment_id = $1, matched_note = $2, processed_at = NOW()
+         WHERE id = $3`,
+        [matchedPending.id, `Conciliado automático con ${matchedPending.order_code}`, pushRow.id]
+      );
+      await whatsappValidator.notifyBusinessOwnersViaWhatsApp(
+        pool,
+        whatsappBot,
+        tenantId,
+        [
+          `*PAGO CONCILIADO EN TIEMPO REAL (BNC Push V2.0)*`,
+          `Pedido: *${matchedPending.order_code}* · Ref *#${d.originBankReference || d.destinyBankReference}*`,
+          `Tipo: *${d.paymentType}* · Monto: *Bs ${d.amount.toFixed(2)}*`,
+          `Producto: ${matchedPending.quantity}x ${matchedPending.product_name}`,
+          `Stock oficial: ${approved.stockDeducted ? `Descontado (restan ${approved.remainingStock})` : "Actualizado"}`,
+          `Cliente notificado: ${approved.whatsappNotified ? "Sí" : "N/A"}`
+        ].join("\n")
+      );
+      return;
+    }
+  }
+
+  // Si aún no existía un pedido pendiente (pago directo en tienda o previo al mensaje), avisar al WhatsApp del dueño AL INSTANTE
+  if (tenantId) {
+    broadcastPaymentEvent(tenantId, "bnc_push_received", {
+      id: pushRow.id,
+      paymentType: d.paymentType,
+      reference: d.originBankReference || d.destinyBankReference,
+      amount: d.amount,
+      originBankCode: d.originBankCode,
+      clientPhone: d.clientPhone,
+      concept: d.concept,
+      receivedAt: pushRow.received_at
+    });
+
+    await whatsappValidator.notifyBusinessOwnersViaWhatsApp(
+      pool,
+      whatsappBot,
+      tenantId,
+      [
+        `*INGRESO BNC RECIBIDO EN VIVO (Push V2.0)*`,
+        `Tipo: *${d.paymentType}* · Monto: *Bs ${d.amount.toFixed(2)}*`,
+        `Ref Origen: *#${d.originBankReference || "N/D"}*${d.destinyBankReference ? ` · Ref BNC: *${d.destinyBankReference}*` : ""}`,
+        `Banco Origen: *${d.originBankCode}*`,
+        d.clientPhone ? `Teléfono Pagador: ${d.clientPhone}` : null,
+        d.debtorId ? `CI/RIF Pagador: ${d.debtorId}` : null,
+        d.concept ? `Concepto: ${d.concept}` : null,
+        `Disponible para validación inmediata desde WhatsApp (*validar ${d.originBankReference || d.destinyBankReference}*).`
+      ].filter(Boolean).join("\n")
+    );
+  }
+}
+
+function createBncPushAuthHandler(environment) {
+  return async (req, res) => {
+    try {
+      const body = req.body || {};
+      const login = body.Login !== undefined ? body.Login : body.login;
+      const password = body.Password !== undefined ? body.Password : body.password;
+      const explicitTenantId = (req.params && req.params.tenantId) || null;
+      const auth = await bncPush.authenticatePushLoginCredentials(pool, login, password, explicitTenantId);
+      if (!auth.ok) {
+        // Regla BNC: HTTP 400 + string descriptivo si las credenciales son inválidas
+        return res.status(400).type("text/plain; charset=utf-8").send(auth.error);
+      }
+      const token = bncPush.signBncPushJwt(auth.login, environment, auth.tenantId);
+      // Regla BNC: HTTP 200 + token en texto plano
+      return res.status(200).type("text/plain; charset=utf-8").send(token);
+    } catch (err) {
+      return res.status(400).type("text/plain; charset=utf-8").send(`Error de autenticación: ${err.message}`);
+    }
+  };
+}
+
+function createBncPushWebhookHandler(environment) {
+  return async (req, res) => {
+    // 1) Ping inicial automático de certificación BNC (GET / HEAD / OPTIONS / POST ping -> 200 OK inmediato)
+    if (bncPush.isPingPayload(req)) {
+      return res.status(200).json({
+        ok: true,
+        ping: "pong",
+        service: "SINKROO BNC NotificationPush V2.0",
+        environment,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    // 2) Autenticación obligatoria (x-api-key o Authorization: Bearer <jwt>) -> 401 texto plano si falla
+    const explicitTenantId = (req.params && req.params.tenantId) || null;
+    const auth = await bncPush.authenticatePushNotificationRequest(req, pool, explicitTenantId);
+    if (!auth.ok) {
+      return res.status(401).type("text/plain; charset=utf-8").send(auth.error);
+    }
+
+    // 3) Regla crítica BNC: confirmar recepción INMEDIATAMENTE con HTTP 200 OK antes de cualquier lógica interna
+    const payloadCopy = req.body ? JSON.parse(JSON.stringify(req.body)) : {};
+    res.status(200).json({
+      ok: true,
+      received: true,
+      environment,
+      timestamp: new Date().toISOString()
+    });
+
+    // 4) Procesamiento riguroso, deduplicación, stock y WhatsApp DESPUÉS de responder 200 OK
+    setImmediate(() => {
+      processBncPushNotificationAsync(payloadCopy, environment, auth.method, auth.matchedTenantId).catch((err) => {
+        console.error(`[BNC Push ${environment}] Error post-200:`, err.message);
+      });
+    });
+  };
+}
+
+// Rutas oficiales Ambiente PRODUCCIÓN (Certificación BNC)
+app.post("/api/bnc/push/auth", createBncPushAuthHandler("PROD"));
+app.all("/api/bnc/push/notifications", createBncPushWebhookHandler("PROD"));
+
+// Rutas oficiales Ambiente DESARROLLO / QA (Certificación BNC obligatoria)
+app.post("/api/bnc/push/dev/auth", createBncPushAuthHandler("DEV"));
+app.all("/api/bnc/push/dev/notifications", createBncPushWebhookHandler("DEV"));
+
+// Rutas dedicadas por negocio afiliado (Multi-Tenant)
+app.post("/api/bnc/push/tenant/:tenantId/auth", createBncPushAuthHandler("PROD"));
+app.all("/api/bnc/push/tenant/:tenantId/notifications", createBncPushWebhookHandler("PROD"));
+app.all("/api/bnc/push/tenant/:tenantId/dev/notifications", createBncPushWebhookHandler("DEV"));
+
+// Consulta de historial Push y URLs de certificación desde Dashboard / Admin
+app.get("/api/bnc/push/logs", requireAuth, async (req, res) => {
+  try {
+    const isSuper = req.client.role === "SUPERADMIN";
+    const envFilter = String((req.query && req.query.env) || "").toUpperCase();
+    const limit = Math.min(100, Math.max(1, parseInt(req.query && req.query.limit, 10) || 30));
+    const where = [];
+    const params = [];
+    if (!isSuper) {
+      params.push(req.client.tenant_id);
+      where.push(`(tenant_id = $${params.length} OR tenant_id IS NULL)`);
+    }
+    if (envFilter === "DEV" || envFilter === "PROD") {
+      params.push(envFilter);
+      where.push(`environment = $${params.length}`);
+    }
+    params.push(limit);
+    const sql = `SELECT id, environment, tenant_id, payment_type, origin_bank_reference, destiny_bank_reference,
+                        origin_bank_code, tx_date, tx_hour, currency_code, amount, commerce_id, commerce_phone,
+                        client_phone, concept, debtor_id, creditor_account, auth_method, process_status,
+                        matched_payment_id, matched_note, received_at, processed_at
+                 FROM bnc_push_notifications
+                 ${where.length ? "WHERE " + where.join(" AND ") : ""}
+                 ORDER BY received_at DESC LIMIT $${params.length}`;
+    const rows = await pool.query(sql, params);
+    const publicBase = `${req.protocol}://${req.get("host")}`;
+    res.json({
+      success: true,
+      endpoints: bncPush.buildPushEndpointsSummary(process.env.APP_PUBLIC_URL || publicBase, req.client.tenant_id),
+      notifications: rows.rows
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/bnc/push/generate-key", requireAuth, async (req, res) => {
+  try {
+    const targetTenantId =
+      req.client.role === "SUPERADMIN" && req.body && req.body.tenantId
+        ? String(req.body.tenantId).trim()
+        : req.client.tenant_id;
+    const newKey = bncPush.generatePushApiKey();
+    const existing = await pool.query(`SELECT id FROM bank_integrations WHERE tenant_id = $1 LIMIT 1`, [targetTenantId]);
+    if (existing.rows.length) {
+      await pool.query(`UPDATE bank_integrations SET push_api_key = $1, updated_at = NOW() WHERE id = $2`, [
+        newKey,
+        existing.rows[0].id
+      ]);
+    } else {
+      await upsertBankConfigRow("TENANT", targetTenantId, { provider: "BNC", pushApiKey: newKey });
+    }
+    res.json({
+      success: true,
+      pushApiKey: newKey,
+      endpoints: bncPush.buildPushEndpointsSummary(process.env.APP_PUBLIC_URL, targetTenantId),
+      message: "Nueva x-api-key generada para BNC NotificationPush V2.0. Cópiala ahora para entregarla al BNC."
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/bnc/push/simulate-dev", requireAuth, async (req, res) => {
+  try {
+    const sample = Object.assign(
+      {
+        PaymentType: "P2P",
+        OriginBankReference: String(Math.floor(10000000 + Math.random() * 89999999)),
+        DestinyBankReference: String(Math.floor(10000000 + Math.random() * 89999999)),
+        OriginBankCode: "0105",
+        ClientID: "V12345678",
+        Hour: new Date().toISOString().slice(11, 16).replace(":", ""),
+        CurrencyCode: "0928",
+        Amount: "150.00",
+        Date: new Date().toISOString().slice(0, 10).replace(/-/g, ""),
+        CommerceID: req.client.account_rif || "J500000001",
+        CommercePhone: "00584246003606",
+        ClientPhone: "00584121234567",
+        Concept: "Prueba certificacion DEV SINKROO"
+      },
+      req.body || {}
+    );
+    await processBncPushNotificationAsync(sample, "DEV", "SIMULATE_DEV", req.client.tenant_id);
+    res.json({
+      success: true,
+      message: `Notificación DEV simulada y deduplicada correctamente (Ref #${sample.OriginBankReference}).`,
+      sample
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -1822,40 +2318,39 @@ app.post("/api/payments/pending", requireAuth, requireActiveSubscription, async 
   }
 });
 
-app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscription, async (req, res) => {
+async function approvePendingPaymentAtomic(tenantId, paymentId, actorLabel) {
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
     const payRes = await db.query(
       `SELECT * FROM pending_payments WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
-      [req.params.id, req.client.tenant_id]
+      [paymentId, tenantId]
     );
     if (!payRes.rows.length) {
       await db.query("ROLLBACK");
-      return res.status(404).json({ success: false, error: "Alerta de pago no encontrada." });
+      return { ok: false, statusCode: 404, error: "Alerta de pago no encontrada." };
     }
     const row = payRes.rows[0];
     if (row.status !== "PENDING") {
       await db.query("ROLLBACK");
-      return res.status(409).json({ success: false, error: `Este pago ya fue marcado como ${row.status}.` });
+      return { ok: false, statusCode: 409, error: `Este pago ya fue marcado como ${row.status}.` };
     }
 
     let stockDeducted = false;
     let remainingStock = null;
 
-    // Localizar producto por product_id, SKU o nombre y descontar del stock oficial
     let targetProductId = row.product_id;
     if (!targetProductId && row.sku) {
       const bySku = await db.query(
         `SELECT id FROM products WHERE tenant_id = $1 AND sku = $2 AND is_active = true LIMIT 1`,
-        [req.client.tenant_id, row.sku]
+        [tenantId, row.sku]
       );
       if (bySku.rows.length) targetProductId = bySku.rows[0].id;
     }
     if (!targetProductId && row.product_name) {
       const byName = await db.query(
         `SELECT id FROM products WHERE tenant_id = $1 AND LOWER(name) = LOWER($2) AND is_active = true LIMIT 1`,
-        [req.client.tenant_id, row.product_name]
+        [tenantId, row.product_name]
       );
       if (byName.rows.length) targetProductId = byName.rows[0].id;
     }
@@ -1882,8 +2377,11 @@ app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscrip
       `UPDATE pending_payments
        SET status = 'APPROVED', stock_deducted = $1, validated_by = $2, validated_at = NOW()
        WHERE id = $3 RETURNING *`,
-      [stockDeducted, req.client.email, row.id]
+      [stockDeducted, actorLabel || "SYSTEM", row.id]
     );
+
+    const bizRes = await db.query(`SELECT business_name FROM web_clients WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+    const bizName = (bizRes.rows[0] && bizRes.rows[0].business_name) || "SINKR∞";
 
     await db
       .query(
@@ -1891,30 +2389,29 @@ app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscrip
          VALUES ($1, $2, 'PAYMENT_APPROVED_STOCK_DEDUCTED', $3, $4::jsonb, NOW())`,
         [
           uuidv4(),
-          req.client.tenant_id,
-          `Pago Ref #${row.reference} aprobado (${row.quantity}x ${row.product_name})${stockDeducted ? ` · Stock restante: ${remainingStock}` : ""}`,
-          JSON.stringify({ orderCode: row.order_code, reference: row.reference, stockDeducted, remainingStock })
+          tenantId,
+          `Pago Ref #${row.reference} aprobado por ${actorLabel} (${row.quantity}x ${row.product_name})${stockDeducted ? ` · Stock restante: ${remainingStock}` : ""}`,
+          JSON.stringify({ orderCode: row.order_code, reference: row.reference, stockDeducted, remainingStock, actor: actorLabel })
         ]
       )
       .catch(() => {});
 
     await db.query("COMMIT");
-    invalidateTenantInventoryCache(req.client.tenant_id);
+    invalidateTenantInventoryCache(tenantId);
 
     const payment = sanitizePendingPayment(updated.rows[0]);
-    broadcastPaymentEvent(req.client.tenant_id, "payment_updated", payment);
+    broadcastPaymentEvent(tenantId, "payment_updated", payment);
 
-    // Si hay teléfono del cliente y WhatsApp Bot está conectado, confirmar liberación del pedido
     let whatsappNotified = false;
     if (payment.customerPhone) {
       whatsappNotified = await whatsappBot.sendTextMessage(
         payment.customerPhone,
-        `¡Pago verificado! Ref *#${payment.reference}* (Pedido *${payment.orderCode}*). Tu pedido de *${payment.quantity}x ${payment.productName}* ha sido liberado y confirmado. ¡Gracias por comprar en ${req.client.business_name}!`
+        `¡Pago verificado! Ref *#${payment.reference}* (Pedido *${payment.orderCode}*). Tu pedido de *${payment.quantity}x ${payment.productName}* ha sido liberado y confirmado. ¡Gracias por comprar en ${bizName}!`
       );
     }
 
-    res.json({
-      success: true,
+    return {
+      ok: true,
       payment,
       stockDeducted,
       remainingStock,
@@ -1922,30 +2419,30 @@ app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscrip
       message: stockDeducted
         ? `Pago #${payment.reference} aprobado y descontado del stock oficial (quedan ${remainingStock} unid.).`
         : `Pago #${payment.reference} aprobado correctamente.`
-    });
+    };
   } catch (err) {
     await db.query("ROLLBACK").catch(() => {});
-    res.status(500).json({ success: false, error: err.message });
+    return { ok: false, statusCode: 500, error: err.message };
   } finally {
     db.release();
   }
-});
+}
 
-app.post("/api/payments/pending/:id/reject", requireAuth, requireActiveSubscription, async (req, res) => {
+async function rejectPendingPaymentAtomic(tenantId, paymentId, actorLabel, reason) {
   try {
-    const reason = String((req.body && req.body.reason) || "Referencia no encontrada en banco").trim();
+    const cleanReason = String(reason || "Referencia no encontrada en banco").trim();
     const updated = await pool.query(
       `UPDATE pending_payments
        SET status = 'REJECTED', validated_by = $1, validated_at = NOW(), receipt_note = COALESCE(NULLIF($2, ''), receipt_note)
        WHERE id = $3 AND tenant_id = $4 AND status = 'PENDING'
        RETURNING *`,
-      [req.client.email, reason, req.params.id, req.client.tenant_id]
+      [actorLabel || "SYSTEM", cleanReason, paymentId, tenantId]
     );
     if (!updated.rows.length) {
-      return res.status(404).json({ success: false, error: "Pago pendiente no encontrado o ya procesado." });
+      return { ok: false, statusCode: 404, error: "Pago pendiente no encontrado o ya procesado." };
     }
     const payment = sanitizePendingPayment(updated.rows[0]);
-    broadcastPaymentEvent(req.client.tenant_id, "payment_updated", payment);
+    broadcastPaymentEvent(tenantId, "payment_updated", payment);
 
     if (payment.customerPhone) {
       whatsappBot
@@ -1956,10 +2453,38 @@ app.post("/api/payments/pending/:id/reject", requireAuth, requireActiveSubscript
         .catch(() => {});
     }
 
-    res.json({ success: true, payment, message: `Pago #${payment.reference} rechazado. El stock no fue modificado.` });
+    return {
+      ok: true,
+      payment,
+      message: `Pago #${payment.reference} rechazado. El stock no fue modificado.`
+    };
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    return { ok: false, statusCode: 500, error: err.message };
   }
+}
+
+app.post("/api/payments/pending/:id/approve", requireAuth, requireActiveSubscription, async (req, res) => {
+  const result = await approvePendingPaymentAtomic(req.client.tenant_id, req.params.id, req.client.email);
+  if (!result.ok) {
+    return res.status(result.statusCode || 500).json({ success: false, error: result.error });
+  }
+  res.json({
+    success: true,
+    payment: result.payment,
+    stockDeducted: result.stockDeducted,
+    remainingStock: result.remainingStock,
+    whatsappNotified: result.whatsappNotified,
+    message: result.message
+  });
+});
+
+app.post("/api/payments/pending/:id/reject", requireAuth, requireActiveSubscription, async (req, res) => {
+  const reason = String((req.body && req.body.reason) || "Referencia no encontrada en banco").trim();
+  const result = await rejectPendingPaymentAtomic(req.client.tenant_id, req.params.id, req.client.email, reason);
+  if (!result.ok) {
+    return res.status(result.statusCode || 500).json({ success: false, error: result.error });
+  }
+  res.json({ success: true, payment: result.payment, message: result.message });
 });
 
 // ============================================================================
@@ -2972,48 +3497,55 @@ app.post("/api/admin/send-weekly-reports", requireAuth, requireSuperadmin, async
 
 app.put("/api/admin/bank-global", requireAuth, requireSuperadmin, async (req, res) => {
   try {
-    const {
-      provider = "BNC", verificationMode = "MANUAL", apiBaseUrl = "", apiKey, clientSecret,
-      merchantId = "", accountNumber = "", accountPhone = "", accountRif = "", autoApprove = true
-    } = req.body || {};
-    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "BNC";
-    const safeMode = ["MANUAL", "BANK_API", "SIMULATED"].includes(String(verificationMode).toUpperCase())
-      ? String(verificationMode).toUpperCase()
-      : "MANUAL";
-    const cleanAccountNum = String(accountNumber || merchantId || "").replace(/\D/g, "");
+    const savedRow = await upsertBankConfigRow("GLOBAL", null, req.body || {});
+    res.json({ success: true, config: sanitizeBankConfig(savedRow, null) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 
-    const existing = await pool.query(`SELECT * FROM bank_integrations WHERE scope = 'GLOBAL' LIMIT 1`);
-    let saved;
-    if (existing.rows.length) {
-      saved = await pool.query(
-        `UPDATE bank_integrations
-         SET provider = $1, verification_mode = $2, api_base_url = $3,
-             api_key = COALESCE(NULLIF($4, ''), api_key),
-             client_secret = COALESCE(NULLIF($5, ''), client_secret),
-             merchant_id = $6, account_number = $7, account_phone = $8, account_rif = $9,
-             auto_approve = $10, updated_at = NOW()
-         WHERE id = $11 RETURNING *`,
+// Afiliación directa de API Bancaria + BNC Push V2.0 + Validador WhatsApp a un negocio específico (Superadmin)
+app.get("/api/admin/tenants/:tenantId/bank", requireAuth, requireSuperadmin, async (req, res) => {
+  try {
+    const tenantId = req.params.tenantId;
+    const bankRes = await pool.query(`SELECT * FROM bank_integrations WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+    const bizRes = await pool.query(`SELECT id, tenant_id, business_name, email, phone FROM web_clients WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+    res.json({
+      success: true,
+      business: bizRes.rows[0] || null,
+      config: sanitizeBankConfig(bankRes.rows[0] || null, tenantId)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.put("/api/admin/tenants/:tenantId/bank", requireAuth, requireSuperadmin, async (req, res) => {
+  try {
+    const tenantId = req.params.tenantId;
+    const savedRow = await upsertBankConfigRow("TENANT", tenantId, req.body || {});
+    await pool
+      .query(
+        `INSERT INTO operation_logs (id, tenant_id, operation, description, metadata, created_at)
+         VALUES ($1, $2, 'ADMIN_AFFILIATE_BANK', $3, $4::jsonb, NOW())`,
         [
-          safeProvider, safeMode, String(apiBaseUrl).trim(),
-          apiKey ? String(apiKey).trim() : "", clientSecret ? String(clientSecret).trim() : "",
-          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
-          Boolean(autoApprove), existing.rows[0].id
+          uuidv4(),
+          tenantId,
+          `Superadmin afilió API bancaria (${savedRow.provider} · ${savedRow.verification_mode}) + WhatsApp Caja`,
+          JSON.stringify({
+            provider: savedRow.provider,
+            mode: savedRow.verification_mode,
+            ownerWhatsappPhones: savedRow.owner_whatsapp_phones,
+            whatsappOnlyMode: savedRow.whatsapp_only_mode
+          })
         ]
-      );
-    } else {
-      saved = await pool.query(
-        `INSERT INTO bank_integrations
-          (id, tenant_id, scope, provider, verification_mode, api_base_url, api_key, client_secret,
-           merchant_id, account_number, account_phone, account_rif, auto_approve, updated_at)
-         VALUES ($1, NULL, 'GLOBAL', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW()) RETURNING *`,
-        [
-          uuidv4(), safeProvider, safeMode, String(apiBaseUrl).trim(),
-          apiKey ? String(apiKey).trim() : null, clientSecret ? String(clientSecret).trim() : null,
-          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(), Boolean(autoApprove)
-        ]
-      );
-    }
-    res.json({ success: true, config: sanitizeBankConfig(saved.rows[0]) });
+      )
+      .catch(() => {});
+    res.json({
+      success: true,
+      config: sanitizeBankConfig(savedRow, tenantId),
+      message: "API Bancaria y Validador WhatsApp afiliados correctamente al negocio."
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

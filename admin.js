@@ -353,7 +353,32 @@
     if (document.getElementById("admBankAccount")) document.getElementById("admBankAccount").value = cfg.accountNumber || "";
     document.getElementById("admBankPhone").value = cfg.accountPhone || "0424-6003606";
     document.getElementById("admBankRif").value = cfg.accountRif || "V-31.091.406";
+    if (document.getElementById("admBankOwnerPhones")) document.getElementById("admBankOwnerPhones").value = cfg.ownerWhatsappPhones || "";
     document.getElementById("admBankModePill").textContent = `${cfg.provider || "BNC"} · ${cfg.verificationMode || "MANUAL"}`;
+
+    const pushBox = document.getElementById("admBncPushInfo");
+    if (pushBox && cfg.pushEndpoints) {
+      const ep = cfg.pushEndpoints;
+      pushBox.innerHTML =
+        `<strong>DEV Webhook:</strong> <code>${esc(ep.devWebhookUrl)}</code> · <strong>DEV Auth JWT:</strong> <code>${esc(ep.devAuthUrl)}</code><br />` +
+        `<strong>PROD Webhook:</strong> <code>${esc(ep.tenantWebhookUrl || ep.prodWebhookUrl)}</code> · <strong>PROD Auth JWT:</strong> <code>${esc(ep.prodAuthUrl)}</code><br />` +
+        `<strong>x-api-key actual:</strong> <code>${esc(cfg.pushApiKeyMasked || "Sin generar aún")}</code>`;
+    }
+  }
+
+  function populateBankTenantSelector(users) {
+    const sel = document.getElementById("admBankTargetTenant");
+    if (!sel) return;
+    const prev = sel.value || "GLOBAL";
+    const opts = [`<option value="GLOBAL">Configuración Global de Plataforma</option>`].concat(
+      (users || []).map(
+        (u) => `<option value="${esc(u.tenantId)}">Negocio: ${esc(u.businessName)} (${esc(u.email)})</option>`
+      )
+    );
+    sel.innerHTML = opts.join("");
+    if (Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
   }
 
   async function loadOverview() {
@@ -380,6 +405,7 @@
       renderDailyTrendChart(overviewData.dailyTrend, t.plans);
       renderUsersTable(document.getElementById("admUserSearch").value);
       renderAuditLogs(overviewData.recentLogs);
+      populateBankTenantSelector(overviewData.users);
       hydrateBankForm(overviewData.globalBank);
     } catch (err) {
       toast("Error cargando Superadmin: " + err.message);
@@ -489,11 +515,33 @@
       });
     }
 
-    // Guardar configuración bancaria global
+    const admTargetSel = document.getElementById("admBankTargetTenant");
+    if (admTargetSel) {
+      admTargetSel.addEventListener("change", async () => {
+        const target = admTargetSel.value;
+        if (target === "GLOBAL") {
+          hydrateBankForm(overviewData && overviewData.globalBank);
+          return;
+        }
+        try {
+          const res = await api(`/api/admin/tenants/${encodeURIComponent(target)}/bank`);
+          hydrateBankForm(res.config);
+          toast(`Cargada configuración bancaria de ${(res.business && res.business.business_name) || "negocio"}`);
+        } catch (err) {
+          toast("Error cargando banco del negocio: " + err.message);
+        }
+      });
+    }
+
+    // Guardar configuración bancaria global o afiliar a un negocio específico
     document.getElementById("adminBankForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const res = await api("/api/admin/bank-global", {
+        const target = (document.getElementById("admBankTargetTenant") && document.getElementById("admBankTargetTenant").value) || "GLOBAL";
+        const endpoint = target === "GLOBAL"
+          ? "/api/admin/bank-global"
+          : `/api/admin/tenants/${encodeURIComponent(target)}/bank`;
+        const res = await api(endpoint, {
           method: "PUT",
           body: JSON.stringify({
             provider: document.getElementById("admBankProvider").value,
@@ -504,17 +552,53 @@
             accountNumber: (document.getElementById("admBankAccount") && document.getElementById("admBankAccount").value.trim()) || "",
             accountPhone: document.getElementById("admBankPhone").value.trim(),
             accountRif: document.getElementById("admBankRif").value.trim(),
+            ownerWhatsappPhones: (document.getElementById("admBankOwnerPhones") && document.getElementById("admBankOwnerPhones").value.trim()) || "",
+            whatsappAutoNotify: true,
             autoApprove: true
           })
         });
         document.getElementById("admBankKey").value = "";
         document.getElementById("admBankSecret").value = "";
         hydrateBankForm(res.config);
-        toast("Configuración de API Bancaria guardada");
+        toast(target === "GLOBAL" ? "API Bancaria global guardada" : "API Bancaria y WhatsApp afiliados al negocio correctamente");
       } catch (err) {
         toast("Error guardando banco: " + err.message);
       }
     });
+
+    const admGenPushBtn = document.getElementById("adminGenPushKeyBtn");
+    if (admGenPushBtn) {
+      admGenPushBtn.addEventListener("click", async () => {
+        const out = document.getElementById("adminBankTestOut");
+        const target = (document.getElementById("admBankTargetTenant") && document.getElementById("admBankTargetTenant").value) || "GLOBAL";
+        out.hidden = false;
+        out.textContent = "Generando x-api-key para BNC NotificationPush V2.0...";
+        try {
+          const payload = target !== "GLOBAL" ? { tenantId: target } : {};
+          const res = await api("/api/bnc/push/generate-key", { method: "POST", body: JSON.stringify(payload) });
+          out.textContent = JSON.stringify(res, null, 2);
+          toast("Nueva x-api-key BNC Push generada");
+        } catch (err) {
+          out.textContent = err.message;
+        }
+      });
+    }
+
+    const admSimPushBtn = document.getElementById("adminSimPushDevBtn");
+    if (admSimPushBtn) {
+      admSimPushBtn.addEventListener("click", async () => {
+        const out = document.getElementById("adminBankTestOut");
+        out.hidden = false;
+        out.textContent = "Ejecutando simulación BNC NotificationPush V2.0 (DEV)...";
+        try {
+          const res = await api("/api/bnc/push/simulate-dev", { method: "POST", body: "{}" });
+          out.textContent = JSON.stringify(res, null, 2);
+          toast("Simulación BNC Push DEV procesada correctamente");
+        } catch (err) {
+          out.textContent = err.message;
+        }
+      });
+    }
 
     const admTestBncBtn = document.getElementById("adminTestBncBtn");
     if (admTestBncBtn) {

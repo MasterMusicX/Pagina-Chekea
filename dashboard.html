@@ -405,6 +405,21 @@
                 </div>
               </div>
 
+              <div class="field-light">
+                <label for="uBankOwnerPhones">WhatsApp Caja / Dueño(s) (validar pagos SIN abrir la web)</label>
+                <input type="text" id="uBankOwnerPhones" placeholder="584121234567, 584147654321 (separados por coma)" />
+                <small style="color:#6e6e73;display:block;margin-top:4px;">Recibirán alertas BNC Push al instante y podrán enviar <code>validar REF</code>, <code>aprobar PED-XXXX</code>, <code>saldo</code> o <code>pendientes</code> directo en WhatsApp.</small>
+              </div>
+
+              <div class="field-light" style="background:#f5f5f7;padding:12px;border-radius:10px;border:1px solid #e5e5ea;">
+                <label style="margin-bottom:6px;">BNC NotificationPush V2.0 (URLs para certificación DEV y PROD)</label>
+                <div id="dashBncPushInfo" style="font-size:0.78rem;color:#1d1d1f;line-height:1.5;word-break:break-all;">Cargando URLs de webhook BNC Push...</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                  <button type="button" class="btn btn--secondary btn--xs" id="dashGenPushKeyBtn">Generar x-api-key Push</button>
+                  <button type="button" class="btn btn--ghost-dark btn--xs" id="dashSimPushDevBtn">Probar Push DEV</button>
+                </div>
+              </div>
+
               <div class="form-row-2">
                 <button type="submit" class="btn btn--primary btn--full">Guardar API Bancaria</button>
                 <button type="button" class="btn btn--secondary btn--full" id="dashTestBncBtn">Probar BNC (LogOn + Saldo)</button>

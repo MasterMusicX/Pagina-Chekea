@@ -756,6 +756,16 @@
       appendTestMsg("¡Listo! Pregúntame por cualquier producto que hayas cargado arriba para comprobar que ya lo asimilé.", "bot", "Tu Bot");
     });
 
+    function renderDashPushInfo(c) {
+      const box = document.getElementById("dashBncPushInfo");
+      if (!box || !c || !c.pushEndpoints) return;
+      const ep = c.pushEndpoints;
+      box.innerHTML =
+        `<strong>DEV:</strong> <code>${escapeHtml(ep.devWebhookUrl)}</code><br />` +
+        `<strong>PROD:</strong> <code>${escapeHtml(ep.tenantWebhookUrl || ep.prodWebhookUrl)}</code><br />` +
+        `<strong>x-api-key:</strong> <code>${escapeHtml(c.pushApiKeyMasked || "Sin generar aún")}</code>`;
+    }
+
     // Cargar y guardar API Bancaria del comercio
     async function loadBankConfig() {
       try {
@@ -767,7 +777,9 @@
         document.getElementById("uBankUrl").value = c.apiBaseUrl || "";
         if (document.getElementById("uBankAccount")) document.getElementById("uBankAccount").value = c.accountNumber || "";
         if (document.getElementById("uBankRif")) document.getElementById("uBankRif").value = c.accountRif || "";
+        if (document.getElementById("uBankOwnerPhones")) document.getElementById("uBankOwnerPhones").value = c.ownerWhatsappPhones || "";
         document.getElementById("dashBankBadge").textContent = `${c.provider || "BNC"} · ${c.verificationMode || "MANUAL"}`;
+        renderDashPushInfo(c);
       } catch {
         // silencioso
       }
@@ -798,15 +810,51 @@
               clientSecret: document.getElementById("uBankSecret").value.trim(),
               accountNumber: (document.getElementById("uBankAccount") && document.getElementById("uBankAccount").value.trim()) || "",
               accountRif: (document.getElementById("uBankRif") && document.getElementById("uBankRif").value.trim()) || "",
+              ownerWhatsappPhones: (document.getElementById("uBankOwnerPhones") && document.getElementById("uBankOwnerPhones").value.trim()) || "",
+              whatsappAutoNotify: true,
               autoApprove: true
             })
           });
           document.getElementById("uBankKey").value = "";
           document.getElementById("uBankSecret").value = "";
           document.getElementById("dashBankBadge").textContent = `${res.config.provider} · ${res.config.verificationMode}`;
-          toast("Configuración de API Bancaria guardada en Neon DB");
+          renderDashPushInfo(res.config);
+          toast("API Bancaria y Validador WhatsApp guardados en Neon DB");
         } catch (err) {
           toast("Error guardando API Bancaria: " + err.message);
+        }
+      });
+    }
+
+    const genPushKeyBtn = document.getElementById("dashGenPushKeyBtn");
+    if (genPushKeyBtn) {
+      genPushKeyBtn.addEventListener("click", async () => {
+        const out = document.getElementById("dashBankTestOut");
+        out.hidden = false;
+        out.textContent = "Generando x-api-key para BNC NotificationPush V2.0...";
+        try {
+          const res = await apiRequest("/api/bnc/push/generate-key", { method: "POST", body: "{}" });
+          out.textContent = JSON.stringify(res, null, 2);
+          await loadBankConfig();
+          toast("Nueva x-api-key Push generada. Cópiala del cuadro inferior.");
+        } catch (err) {
+          out.textContent = err.message;
+        }
+      });
+    }
+
+    const simPushDevBtn = document.getElementById("dashSimPushDevBtn");
+    if (simPushDevBtn) {
+      simPushDevBtn.addEventListener("click", async () => {
+        const out = document.getElementById("dashBankTestOut");
+        out.hidden = false;
+        out.textContent = "Simulando notificación BNC NotificationPush V2.0 (DEV)...";
+        try {
+          const res = await apiRequest("/api/bnc/push/simulate-dev", { method: "POST", body: "{}" });
+          out.textContent = JSON.stringify(res, null, 2);
+          toast("Push DEV validado y registrado en Neon DB");
+        } catch (err) {
+          out.textContent = err.message;
         }
       });
     }

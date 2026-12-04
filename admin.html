@@ -253,17 +253,30 @@
           </div>
         </div>
 
-        <!-- CONFIGURACIÓN GLOBAL DE API BANCARIA -->
+        <!-- AFILIACIÓN DE API BANCARIA (GLOBAL O POR NEGOCIO) + BNC PUSH V2.0 + WHATSAPP SIN DASHBOARD -->
         <div class="dash-card dash-card--dark" style="margin-bottom:24px;">
             <div class="dash-card__head">
               <div>
-                <span class="card-kicker">Conciliación Automática Venezuela</span>
-                <h2>API Bancaria Global (Bots Vendidos)</h2>
+                <span class="card-kicker">Afiliación Bancaria + BNC NotificationPush V2.0 + Validador WhatsApp</span>
+                <h2>API Bancaria Global y por Negocio</h2>
               </div>
               <span class="verified-chip" id="admBankModePill">MANUAL</span>
             </div>
 
             <form id="adminBankForm" class="dash-form">
+              <div class="form-row-2">
+                <div class="field">
+                  <label for="admBankTargetTenant">Alcance / Negocio a Afiliar</label>
+                  <select id="admBankTargetTenant">
+                    <option value="GLOBAL">Configuración Global de Plataforma</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="admBankOwnerPhones">WhatsApp Caja / Dueño(s) (validar pagos SIN abrir la web)</label>
+                  <input type="text" id="admBankOwnerPhones" placeholder="584121234567, 584147654321 (separados por coma)" />
+                </div>
+              </div>
+
               <div class="form-row-3">
                 <div class="field">
                   <label for="admBankProvider">Banco / Proveedor</label>
@@ -316,9 +329,16 @@
                 </div>
               </div>
 
+              <div class="field" style="background:rgba(255,255,255,0.06);padding:12px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);">
+                <label style="margin-bottom:6px;">BNC NotificationPush V2.0 · URLs de Certificación (Desarrollo y Producción)</label>
+                <div id="admBncPushInfo" style="font-size:0.8rem;color:#e5e5ea;line-height:1.55;word-break:break-all;">Cargando URLs de BNC Push V2.0...</div>
+              </div>
+
               <div class="admin-bank-actions">
-                <button type="submit" class="btn btn--primary btn--sm">Guardar API Bancaria</button>
+                <button type="submit" class="btn btn--primary btn--sm">Guardar / Afiliar API Bancaria</button>
                 <button type="button" class="btn btn--glass btn--sm" id="adminTestBncBtn">Probar BNC (LogOn + Saldo)</button>
+                <button type="button" class="btn btn--glass btn--sm" id="adminGenPushKeyBtn">Generar x-api-key Push</button>
+                <button type="button" class="btn btn--glass btn--sm" id="adminSimPushDevBtn">Simular Push DEV</button>
                 <button type="button" class="btn btn--glass btn--sm" id="adminTestBankBtn">Probar validación Ref #849201</button>
               </div>
               <div class="api-test-output" id="adminBankTestOut" hidden></div>
