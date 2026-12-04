@@ -285,35 +285,40 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label for="admBankUrl">URL Endpoint API del Banco</label>
-                  <input type="url" id="admBankUrl" placeholder="https://apimbu.mercantilbanco.com/..." />
+                  <label for="admBankUrl">URL Base API del Banco (BNC: :16500)</label>
+                  <input type="url" id="admBankUrl" placeholder="https://servicios.bncenlinea.com:16500" />
                 </div>
               </div>
 
               <div class="form-row-2">
                 <div class="field">
-                  <label for="admBankKey">API Key / Client ID del Banco</label>
-                  <input type="password" id="admBankKey" placeholder="Dejar vacío para conservar actual" />
+                  <label for="admBankKey">ClientGUID / API Key del Banco</label>
+                  <input type="password" id="admBankKey" placeholder="ClientGUID BNC (dejar vacío para conservar actual)" />
                 </div>
                 <div class="field">
-                  <label for="admBankSecret">Client Secret (Firma HMAC)</label>
-                  <input type="password" id="admBankSecret" placeholder="Opcional según banco" />
+                  <label for="admBankSecret">MasterKey / Client Secret (AES-256-CBC BNC)</label>
+                  <input type="password" id="admBankSecret" placeholder="MasterKey BNC" />
                 </div>
               </div>
 
-              <div class="form-row-2">
+              <div class="form-row-3">
+                <div class="field">
+                  <label for="admBankAccount">Cuenta Bancaria BNC (20 dígitos)</label>
+                  <input type="text" id="admBankAccount" placeholder="01910001482101010049" maxlength="24" />
+                </div>
                 <div class="field">
                   <label for="admBankPhone">Teléfono Pago Móvil Receptor</label>
                   <input type="text" id="admBankPhone" placeholder="0424-6003606" />
                 </div>
                 <div class="field">
-                  <label for="admBankRif">C.I. / RIF Receptor</label>
-                  <input type="text" id="admBankRif" placeholder="V-31.091.406" />
+                  <label for="admBankRif">C.I. / RIF Receptor (ClientID BNC)</label>
+                  <input type="text" id="admBankRif" placeholder="J000121532 o V31091406" />
                 </div>
               </div>
 
               <div class="admin-bank-actions">
                 <button type="submit" class="btn btn--primary btn--sm">Guardar API Bancaria</button>
+                <button type="button" class="btn btn--glass btn--sm" id="adminTestBncBtn">Probar BNC (LogOn + Saldo)</button>
                 <button type="button" class="btn btn--glass btn--sm" id="adminTestBankBtn">Probar validación Ref #849201</button>
               </div>
               <div class="api-test-output" id="adminBankTestOut" hidden></div>

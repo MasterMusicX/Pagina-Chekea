@@ -35,6 +35,7 @@ const jwt = require("jsonwebtoken");
 const fetch = require("node-fetch");
 const { Pool } = require("pg");
 const { BANK_PROVIDERS, maskSecret, verifyBankPayment } = require("./bankApi");
+const bncClient = require("./bncClient");
 const whatsappBot = require("./whatsappBot");
 const { generateResilientAiReply, getAiEngineStatus } = require("./aiEngine");
 const mailer = require("./mailer");
@@ -128,7 +129,33 @@ async function getLiveBcvRate(forceRefresh) {
       }
       throw new Error("Formato de tasa inválido");
     } catch (err) {
-      console.warn("[BCV] No se pudo actualizar desde Cotizave (usando respaldo):", err.message);
+      console.warn("[BCV] No se pudo actualizar desde Cotizave:", err.message);
+      // Plan B automático: consultar tasa BCV oficial directo desde BNC si tiene credenciales
+      const bncCreds = bncClient.resolveBncCredentials({});
+      if (bncCreds.clientGUID && bncCreds.masterKey) {
+        try {
+          const bncRateRes = await bncClient.getExchangeRates(bncCreds);
+          const bncUsd = Number(
+            (bncRateRes.data && (bncRateRes.data.PriceRateUSD || bncRateRes.data.PriceRateBCV)) || 0
+          );
+          if (Number.isFinite(bncUsd) && bncUsd > 0) {
+            bcvRateCache.rate = Number(bncUsd.toFixed(4));
+            bcvRateCache.effectiveDate = (bncRateRes.data && (bncRateRes.data.ValueDate || bncRateRes.data.dtRate)) || null;
+            bcvRateCache.updatedAt = new Date().toISOString();
+            bcvRateCache.source = "BCV Oficial · BNC API";
+            bcvRateCache.fetchedAt = Date.now();
+            return {
+              rate: bcvRateCache.rate,
+              effectiveDate: bcvRateCache.effectiveDate,
+              updatedAt: bcvRateCache.updatedAt,
+              source: bcvRateCache.source,
+              cached: false
+            };
+          }
+        } catch (bncErr) {
+          console.warn("[BCV] Plan B BNC tampoco disponible:", bncErr.message);
+        }
+      }
       return {
         rate: bcvRateCache.rate,
         effectiveDate: bcvRateCache.effectiveDate,
@@ -520,15 +547,16 @@ function sanitizeClient(row) {
 function sanitizeBankConfig(row) {
   if (!row) {
     return {
-      provider: "MERCANTIL",
+      provider: "BNC",
       verificationMode: "MANUAL",
-      apiBaseUrl: "",
+      apiBaseUrl: bncClient.DEFAULT_BNC_BASE_URL,
       apiKeyMasked: "",
       hasApiKey: false,
       hasClientSecret: false,
       merchantId: "",
+      accountNumber: process.env.BNC_ACCOUNT_NUMBER || "",
       accountPhone: process.env.PAYMENT_PHONE || "0424-6003606",
-      accountRif: process.env.PAYMENT_RIF || "V-31.091.406",
+      accountRif: process.env.BNC_CLIENT_ID || process.env.PAYMENT_RIF || "V-31.091.406",
       autoApprove: true
     };
   }
@@ -542,6 +570,7 @@ function sanitizeBankConfig(row) {
     hasApiKey: Boolean(row.api_key),
     hasClientSecret: Boolean(row.client_secret),
     merchantId: row.merchant_id || "",
+    accountNumber: row.account_number || row.merchant_id || "",
     accountPhone: row.account_phone || "",
     accountRif: row.account_rif || "",
     autoApprove: row.auto_approve !== false,
@@ -717,11 +746,13 @@ async function ensureSchemaAndSeed() {
       api_key           TEXT,
       client_secret     TEXT,
       merchant_id       TEXT,
+      account_number    TEXT,
       account_phone     TEXT,
       account_rif       TEXT,
       auto_approve      BOOLEAN NOT NULL DEFAULT TRUE,
       updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE bank_integrations ADD COLUMN IF NOT EXISTS account_number TEXT;
 
     CREATE TABLE IF NOT EXISTS pending_payments (
       id             TEXT PRIMARY KEY,
@@ -973,13 +1004,88 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
   // 3) Leer inventario desde caché RAM (30s) para soportar 1.000+ usuarios simultáneos sin saturar Neon
   const allProducts = await getCachedTenantInventory(tenantId);
 
-  // 3.5) Si el cliente reporta una referencia de Pago Móvil, crear alerta en vivo en el Dashboard para liberar stock
+  // 3.5) Si el cliente reporta una referencia de Pago Móvil:
+  //      - Si hay API Bancaria activa (ej. BNC BANK_API), intenta validación automática en tiempo real + descuento oficial de stock.
+  //      - Si está en modo MANUAL o el banco aún no confirma el movimiento, dispara alerta en vivo al Dashboard.
   const detectedPayment = detectPaymentReportInMessage(message, allProducts);
   if (detectedPayment && detectedPayment.reference) {
     const phoneMatch = String(message).match(/\((\d{10,15})\)/);
     const nameMatch = String(message).match(/^([^(:]{2,40})\s*\(\d{10,15}\):/);
     const prod = detectedPayment.product;
     const unitPrice = prod ? Number(prod.base_price || 0) : 0;
+    const totalUsd = Number((unitPrice * detectedPayment.quantity).toFixed(2));
+    const bcv = await getLiveBcvRate(false);
+    const rate = Number((bcv && bcv.rate) || DEFAULT_BCV_FALLBACK);
+    const totalBs = Number((totalUsd * rate).toFixed(2));
+
+    const bankCfg = await resolveEffectiveBankConfig(tenantId).catch(() => null);
+    const bankMode = String((bankCfg && bankCfg.verification_mode) || "MANUAL").toUpperCase();
+
+    if (bankCfg && (bankMode === "BANK_API" || bankMode === "SIMULATED") && bankCfg.auto_approve !== false) {
+      const bankCheck = await verifyBankPayment(bankCfg, {
+        reference: detectedPayment.reference,
+        amountUsd: totalUsd,
+        amountBs: totalBs,
+        payerPhone: phoneMatch ? phoneMatch[1] : ""
+      });
+      recordUsage(tenantId, "BANK_VERIFY", "bot_auto_verify", 0, Date.now() - started);
+
+      if (bankCheck.verified) {
+        const autoAlert = await createPendingPaymentAlert(tenantId, {
+          customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
+          customerPhone: phoneMatch ? phoneMatch[1] : "",
+          productId: prod ? prod.id : null,
+          productName: prod ? prod.name : "Pedido verificado",
+          sku: prod ? prod.sku : "",
+          quantity: detectedPayment.quantity,
+          amountUsd: totalUsd,
+          amountBs: totalBs,
+          reference: detectedPayment.reference,
+          originBank: bankCheck.provider || "BNC",
+          receiptNote: bankCheck.message
+        });
+
+        // Aprobar automáticamente y descontar stock oficial en transacción
+        const db = await pool.connect();
+        try {
+          await db.query("BEGIN");
+          let stockDeducted = false;
+          if (prod && prod.id) {
+            const st = await db.query(
+              `SELECT id, quantity FROM stocks WHERE product_id = $1 ORDER BY quantity DESC LIMIT 1 FOR UPDATE`,
+              [prod.id]
+            );
+            if (st.rows.length) {
+              const nextQty = Math.max(0, Number(st.rows[0].quantity || 0) - detectedPayment.quantity);
+              await db.query(`UPDATE stocks SET quantity = $1, updated_at = NOW() WHERE id = $2`, [nextQty, st.rows[0].id]);
+              stockDeducted = true;
+            }
+          }
+          const upd = await db.query(
+            `UPDATE pending_payments SET status = 'APPROVED', stock_deducted = $1, validated_by = $2, validated_at = NOW()
+             WHERE id = $3 RETURNING *`,
+            [stockDeducted, `AUTO:${bankCheck.provider}`, autoAlert.id]
+          );
+          await db.query("COMMIT");
+          invalidateTenantInventoryCache(tenantId);
+          if (upd.rows.length) {
+            broadcastPaymentEvent(tenantId, "payment_updated", sanitizePendingPayment(upd.rows[0]));
+          }
+        } catch {
+          await db.query("ROLLBACK").catch(() => {});
+        } finally {
+          db.release();
+        }
+
+        recordUsage(tenantId, "CHATBOT_MSG", endpointLabel || "/api/bot/chat", 0, Date.now() - started);
+        return {
+          reply: `¡Pago verificado automáticamente con *${bankCheck.provider}*! Ref *#${detectedPayment.reference}* (Pedido *${autoAlert.orderCode}* · ${detectedPayment.quantity}x ${autoAlert.productName}). Tu pedido ha sido confirmado y liberado.`,
+          source: `Validación Automática ${bankCheck.provider}`,
+          bankVerification: bankCheck
+        };
+      }
+    }
+
     const createdAlert = await createPendingPaymentAlert(tenantId, {
       customerName: nameMatch ? nameMatch[1].trim() : "Cliente",
       customerPhone: phoneMatch ? phoneMatch[1] : "",
@@ -987,7 +1093,8 @@ async function generateInventoryBotReply(clientRow, message, endpointLabel) {
       productName: prod ? prod.name : "Pedido por confirmar",
       sku: prod ? prod.sku : "",
       quantity: detectedPayment.quantity,
-      amountUsd: Number((unitPrice * detectedPayment.quantity).toFixed(2)),
+      amountUsd: totalUsd,
+      amountBs: totalBs,
       reference: detectedPayment.reference,
       originBank: "Pago Móvil",
       receiptNote: String(message).slice(0, 220)
@@ -1366,21 +1473,23 @@ app.get("/api/bank/config", requireAuth, async (req, res) => {
 app.put("/api/bank/config", requireAuth, async (req, res) => {
   try {
     const {
-      provider = "MERCANTIL",
+      provider = "BNC",
       verificationMode = "MANUAL",
       apiBaseUrl = "",
       apiKey,
       clientSecret,
       merchantId = "",
+      accountNumber = "",
       accountPhone = "",
       accountRif = "",
       autoApprove = true
     } = req.body || {};
 
-    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "MERCANTIL";
+    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "BNC";
     const safeMode = ["MANUAL", "BANK_API", "SIMULATED"].includes(String(verificationMode).toUpperCase())
       ? String(verificationMode).toUpperCase()
       : "MANUAL";
+    const cleanAccountNum = String(accountNumber || merchantId || "").replace(/\D/g, "");
 
     const existing = await pool.query(`SELECT * FROM bank_integrations WHERE tenant_id = $1 LIMIT 1`, [req.client.tenant_id]);
     let saved;
@@ -1390,14 +1499,14 @@ app.put("/api/bank/config", requireAuth, async (req, res) => {
          SET provider = $1, verification_mode = $2, api_base_url = $3,
              api_key = COALESCE(NULLIF($4, ''), api_key),
              client_secret = COALESCE(NULLIF($5, ''), client_secret),
-             merchant_id = $6, account_phone = $7, account_rif = $8,
-             auto_approve = $9, updated_at = NOW()
-         WHERE id = $10 RETURNING *`,
+             merchant_id = $6, account_number = $7, account_phone = $8, account_rif = $9,
+             auto_approve = $10, updated_at = NOW()
+         WHERE id = $11 RETURNING *`,
         [
           safeProvider, safeMode, String(apiBaseUrl).trim(),
           apiKey ? String(apiKey).trim() : "",
           clientSecret ? String(clientSecret).trim() : "",
-          String(merchantId).trim(), String(accountPhone).trim(), String(accountRif).trim(),
+          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
           Boolean(autoApprove), existing.rows[0].id
         ]
       );
@@ -1405,12 +1514,12 @@ app.put("/api/bank/config", requireAuth, async (req, res) => {
       saved = await pool.query(
         `INSERT INTO bank_integrations
           (id, tenant_id, scope, provider, verification_mode, api_base_url, api_key, client_secret,
-           merchant_id, account_phone, account_rif, auto_approve, updated_at)
-         VALUES ($1, $2, 'TENANT', $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW()) RETURNING *`,
+           merchant_id, account_number, account_phone, account_rif, auto_approve, updated_at)
+         VALUES ($1, $2, 'TENANT', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW()) RETURNING *`,
         [
           uuidv4(), req.client.tenant_id, safeProvider, safeMode, String(apiBaseUrl).trim(),
           apiKey ? String(apiKey).trim() : null, clientSecret ? String(clientSecret).trim() : null,
-          String(merchantId).trim(), String(accountPhone).trim(), String(accountRif).trim(),
+          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
           Boolean(autoApprove)
         ]
       );
@@ -1419,6 +1528,100 @@ app.put("/api/bank/config", requireAuth, async (req, res) => {
     res.json({ success: true, config: sanitizeBankConfig(saved.rows[0]) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ============================================================================
+// 2.1 ENDPOINTS DIRECTOS API BNC (ESolutions v4.1: LogOn, Saldo, Historial, BCV, C2P)
+// ============================================================================
+app.post("/api/bnc/test", requireAuth, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const creds = bncClient.resolveBncCredentials(cfg);
+    const welcome = await bncClient.checkWelcomeHome(creds);
+
+    if (!creds.clientGUID || !creds.masterKey) {
+      return res.json({
+        success: true,
+        connected: false,
+        welcome,
+        message: "Endpoint BNC verificado. Agrega tu ClientGUID y MasterKey de BNC en el formulario o Variables de Railway para probar Auth/LogOn."
+      });
+    }
+
+    const logon = await bncClient.logOn(creds, true);
+    let rates = null;
+    let balance = null;
+    try {
+      rates = await bncClient.getExchangeRates(creds);
+    } catch {}
+    if (creds.clientID) {
+      try {
+        balance = await bncClient.getBalance(creds);
+      } catch {}
+    }
+
+    res.json({
+      success: true,
+      connected: true,
+      welcome,
+      auth: { workingKeyObtained: Boolean(logon.workingKey), dayKey: logon.dayKey, message: logon.message },
+      rates: rates ? rates.data : null,
+      balance: balance ? balance.data : null
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, connected: false, error: err.message });
+  }
+});
+
+app.get("/api/bnc/balance", requireAuth, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const out = await bncClient.getBalance(cfg);
+    res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/bnc/history", requireAuth, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const out = await bncClient.getHistory(cfg);
+    res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/bnc/rates", requireAuth, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const out = await bncClient.getExchangeRates(cfg);
+    res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/bnc/banks", requireAuth, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const out = await bncClient.getBanks(cfg);
+    res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/bnc/c2p", requireAuth, requireActiveSubscription, async (req, res) => {
+  try {
+    const cfg = await resolveEffectiveBankConfig(req.client.tenant_id);
+    const out = await bncClient.sendC2P(cfg, req.body || {});
+    recordUsage(req.client.tenant_id, "BANK_VERIFY", "/api/bnc/c2p", 0, 0);
+    res.json({ success: out.ok, status: out.status, message: out.message, data: out.data });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
   }
 });
 
@@ -2770,13 +2973,14 @@ app.post("/api/admin/send-weekly-reports", requireAuth, requireSuperadmin, async
 app.put("/api/admin/bank-global", requireAuth, requireSuperadmin, async (req, res) => {
   try {
     const {
-      provider = "MERCANTIL", verificationMode = "MANUAL", apiBaseUrl = "", apiKey, clientSecret,
-      merchantId = "", accountPhone = "", accountRif = "", autoApprove = true
+      provider = "BNC", verificationMode = "MANUAL", apiBaseUrl = "", apiKey, clientSecret,
+      merchantId = "", accountNumber = "", accountPhone = "", accountRif = "", autoApprove = true
     } = req.body || {};
-    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "MERCANTIL";
+    const safeProvider = BANK_PROVIDERS[String(provider).toUpperCase()] ? String(provider).toUpperCase() : "BNC";
     const safeMode = ["MANUAL", "BANK_API", "SIMULATED"].includes(String(verificationMode).toUpperCase())
       ? String(verificationMode).toUpperCase()
       : "MANUAL";
+    const cleanAccountNum = String(accountNumber || merchantId || "").replace(/\D/g, "");
 
     const existing = await pool.query(`SELECT * FROM bank_integrations WHERE scope = 'GLOBAL' LIMIT 1`);
     let saved;
@@ -2786,13 +2990,13 @@ app.put("/api/admin/bank-global", requireAuth, requireSuperadmin, async (req, re
          SET provider = $1, verification_mode = $2, api_base_url = $3,
              api_key = COALESCE(NULLIF($4, ''), api_key),
              client_secret = COALESCE(NULLIF($5, ''), client_secret),
-             merchant_id = $6, account_phone = $7, account_rif = $8,
-             auto_approve = $9, updated_at = NOW()
-         WHERE id = $10 RETURNING *`,
+             merchant_id = $6, account_number = $7, account_phone = $8, account_rif = $9,
+             auto_approve = $10, updated_at = NOW()
+         WHERE id = $11 RETURNING *`,
         [
           safeProvider, safeMode, String(apiBaseUrl).trim(),
           apiKey ? String(apiKey).trim() : "", clientSecret ? String(clientSecret).trim() : "",
-          String(merchantId).trim(), String(accountPhone).trim(), String(accountRif).trim(),
+          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(),
           Boolean(autoApprove), existing.rows[0].id
         ]
       );
@@ -2800,12 +3004,12 @@ app.put("/api/admin/bank-global", requireAuth, requireSuperadmin, async (req, re
       saved = await pool.query(
         `INSERT INTO bank_integrations
           (id, tenant_id, scope, provider, verification_mode, api_base_url, api_key, client_secret,
-           merchant_id, account_phone, account_rif, auto_approve, updated_at)
-         VALUES ($1, NULL, 'GLOBAL', $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW()) RETURNING *`,
+           merchant_id, account_number, account_phone, account_rif, auto_approve, updated_at)
+         VALUES ($1, NULL, 'GLOBAL', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW()) RETURNING *`,
         [
           uuidv4(), safeProvider, safeMode, String(apiBaseUrl).trim(),
           apiKey ? String(apiKey).trim() : null, clientSecret ? String(clientSecret).trim() : null,
-          String(merchantId).trim(), String(accountPhone).trim(), String(accountRif).trim(), Boolean(autoApprove)
+          String(merchantId).trim(), cleanAccountNum, String(accountPhone).trim(), String(accountRif).trim(), Boolean(autoApprove)
         ]
       );
     }

@@ -20,8 +20,8 @@ flowchart TD
     S -->|Plan A: Gemini Flash| AI[server/aiEngine.js]
     AI -->|Plan B Failover| OR[OpenRouter AI]
     AI -->|Plan C 0% caída| CAT[Motor Catálogo Local]
-    S -->|Caché 1 hora| BCV[Cotizave API - Tasa BCV]
-    S -->|Validación Pagos| BANK[server/bankApi.js]
+    S -->|Caché 1 hora + Plan B BNC| BCV[Cotizave / BNC - Tasa BCV]
+    S -->|Validación Pagos + BNC 0191| BANK[server/bankApi.js + server/bncClient.js]
     S -->|Alertas + Reporte Semanal| MAIL[server/mailer.js - SMTP]
     S -->|SSE Push Tiempo Real| DASH[dashboard.html + sw-alerts.js]
 ```
@@ -36,7 +36,8 @@ flowchart TD
 | `server/server.js` | Servidor Express principal. Sirve el frontend estático (bloqueando archivos sensibles), maneja autenticación `scrypt + JWT + X-API-Key`, tasa BCV en vivo (Cotizave con caché 1h), inventario (manual, CSV, JSON, Excel y PDF), cuotas de mensajes, bloqueo de demo 7 días, alertas de pago en tiempo real (SSE) con descuento atómico de stock, API SaaS v1 y Panel Superadmin. |
 | `server/aiEngine.js` | Orquestador de IA diseñado para alta concurrencia (1.000+ consultas simultáneas). Implementa semáforo (`AI_MAX_CONCURRENT`), *Circuit Breaker* de 45s por proveedor, filtro inteligente de los 25 productos más relevantes (ahorra >60% de tokens) y failover automático: **Google Gemini** (`gemini-flash-lite-latest` → `gemini-flash-latest` → `gemini-3.5-flash-lite` → `gemini-3.8-flash`) → **OpenRouter** → **Motor Local de Catálogo**. |
 | `server/whatsappBot.js` | Motor nativo de WhatsApp basado en `@whiskeysockets/baileys@6.7.16`. Genera código QR en ~2 segundos (~30 MB RAM), soporta *Pairing Code* de 8 dígitos, reconexión automática, persistencia en `.wwebjs_auth/baileys_session` y envío de confirmaciones de pago (`sendTextMessage`). |
-| `server/bankApi.js` | Adaptador modular *plug & play* para APIs bancarias venezolanas: Mercantil (`0105`), BDV (`0102`), Banesco (`0134`), BNC (`0191`), Bancamiga (`0172`) y endpoint `CUSTOM`. Soporta modos `MANUAL`, `SIMULATED` y `BANK_API` (con firma `HMAC-SHA256`). |
+| `server/bankApi.js` | Adaptador modular *plug & play* para APIs bancarias venezolanas: BNC (`0191`, vía `bncClient.js`), Mercantil (`0105`), BDV (`0102`), Banesco (`0134`), Bancamiga (`0172`) y endpoint `CUSTOM`. Soporta modos `MANUAL`, `SIMULATED` y `BANK_API` (con firma `HMAC-SHA256` o `DataCypher` BNC). |
+| `server/bncClient.js` | Cliente oficial completo de **BNC ESolutions API v4.1 (0191)** en Node.js nativo (`crypto`): cifrado `DataCypher` (`PBKDF2-SHA1` 1000 iter + salt oficial + `AES-256-CBC` en `UTF-16LE` + `SHA-256`), autenticación diaria `LogOn` con caché de `WorkingKey` hasta medianoche (UTC-4), auto-renovación transparente ante `RWK`, validación inteligente (`ValidateP2P` → `Validate` → `ValidateExistence`), saldos (`FullBalance`), movimientos (`History`), tasa BCV (`ExchangeRates`), bancos (`Banks`), cobro `SendC2P` y QR `GenerateP2PQr`. |
 | `server/mailer.js` | Servicio de correos HTML con `nodemailer` (SMTP). Envía 3 plantillas con marca SINKR∞: alerta de cuota agotada (`sendQuotaExhaustedEmail`), aviso de fin de demo 7 días (`sendTrialExpiredEmail`) y reporte semanal personalizado con mensajes restantes (`sendWeeklyUsageReportEmail`). |
 
 ### Frontend — Páginas HTML
@@ -85,7 +86,7 @@ flowchart TD
    - Plan y cuotas: `plan_tier` (`ESTANDAR` | `PRO` | `GOLD` | `ADMIN`), `payment_status` (`TRIAL` | `PAID` | `ADMIN`), `message_limit` (`500` | `1500` | `15000` | `0`), `messages_used`, `billing_cycle_start`.
    - Demo y notificaciones: `trial_ends_at` (+7 días al registrarse), `quota_alert_sent_at`, `trial_alert_sent_at`, `last_weekly_report_at`.
 6. **`pending_payments`**: cola de pagos por validar en vivo (`order_code`, `customer_name`, `customer_phone`, `product_id`, `product_name`, `sku`, `quantity`, `amount_usd`, `amount_bs`, `reference`, `origin_bank`, `status` [`PENDING`|`APPROVED`|`REJECTED`], `stock_deducted`, `validated_by`, `validated_at`).
-7. **`bank_integrations`**: configuración bancaria por comercio (`scope='TENANT'`) o global (`scope='GLOBAL'`).
+7. **`bank_integrations`**: configuración bancaria por comercio (`scope='TENANT'`) o global (`scope='GLOBAL'`), incluyendo `account_number` (20 dígitos BNC), `account_rif` (`ClientID` BNC), `api_key` (`ClientGUID`) y `api_secret` (`MasterKey`).
 8. **`usage_metrics`**: registro de consumo (`API_CALL`, `CHATBOT_MSG`, `BANK_VERIFY`, `tokens_used`, `latency_ms`) usado en las gráficas del Superadmin.
 9. **`operation_logs`**: auditoría de acciones críticas (creación de usuarios, cambios de clave, pagos aprobados con descuento de stock, alertas enviadas por correo).
 
@@ -123,6 +124,7 @@ flowchart TD
 | `GET` / `POST` | `/api/bot/status`, `/api/bot/toggle`, `/api/bot/restart`, `/api/bot/pairing-code`, `/api/bot/chat` | Control completo del Bot de WhatsApp y probador de chat con inventario real. |
 | `PUT` | `/api/bot/settings` | Personaliza nombre del bot, negocio, horario y delivery. |
 | `GET` / `PUT` / `POST` | `/api/bank/config`, `/api/bank/verify-payment` | Configuración y prueba de API Bancaria del comercio. |
+| `GET` / `POST` | `/api/bnc/test`, `/api/bnc/balance`, `/api/bnc/history`, `/api/bnc/rates`, `/api/bnc/banks`, `/api/bnc/c2p` | Operaciones nativas del Banco Nacional de Crédito (BNC 0191): prueba `LogOn + Saldo`, saldos, movimientos (últimos 3 días), tasas BCV, catálogo de bancos y cobro C2P. |
 | `POST` / `GET` | `/api/v1/chatbot/message`, `/api/v1/chatbot/conversations`, `/api/v1/chatbot/rate/:queryId`, `/api/v1/chatbot/api-keys/generate` | API pública SaaS para integraciones externas y ERP. |
 
 ### Exclusivos Superadmin (`requireSuperadmin`)
@@ -151,6 +153,7 @@ flowchart TD
 | `AI_PRIMARY_PROVIDER` / `AI_MAX_CONCURRENT` | Proveedor inicial (`gemini` o `openrouter`) y límite de concurrencia (`25`). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Datos SMTP (Gmail App Password, Brevo, Resend, Zoho) para enviar correos de alerta de límite y reporte semanal. |
 | `APP_PUBLIC_URL` | URL pública de Railway incluida en los botones de los correos. |
+| `BNC_API_URL`, `BNC_CLIENT_GUID`, `BNC_MASTER_KEY`, `BNC_CLIENT_ID`, `BNC_ACCOUNT_NUMBER`, `BNC_ACCOUNT_PHONE`, `BNC_TEST_OPERATION` | Credenciales oficiales de **BNC ESolutions API v4.1 (0191)**. Pueden cargarse como variables globales en Railway/local o por comercio desde el Dashboard/Admin. |
 | `WHATSAPP_ENABLED`, `WHATSAPP_SESSION_PATH` | Activa el motor Baileys y define la carpeta de sesión. |
 
 ---
@@ -175,7 +178,8 @@ La página `fundadores.html` sigue intacta con las fotos, perfiles y números de
 1. Abre `planes.html` y edita directamente los valores en cada tarjeta `<article data-plan-card="...">` (tanto el texto visible como los atributos `data-setup-usd`, `data-tier-500`, `data-tier-1500` y `data-tier-15000`).
 2. Actualiza los mismos números en `config.js` dentro del arreglo `plans` para que la pasarela de Pago Móvil cobre exactamente el mismo monto.
 
-### C. Cómo activar la validación automática bancaria cuando el banco te dé acceso
+### C. Cómo activar la validación automática bancaria (BNC 0191 u otro banco)
 1. Entra a `admin.html` (global) o `dashboard.html` (por comercio) → tarjeta **API Bancaria**.
-2. Selecciona el banco (`MERCANTIL`, `BDV`, `BANESCO`, `BNC`, `BANCAMIGA` o `CUSTOM`), cambia el modo de `MANUAL` a **`BANK_API`**, pega la URL del endpoint y tus credenciales (`API Key` / `Client Secret`) y guarda.
-3. Pulsa **Probar validación Ref #849201** para verificar la respuesta en vivo.
+2. Selecciona **Banco Nacional de Crédito (BNC - 0191)** (se rellenará automáticamente `https://servicios.bncenlinea.com:16500` o pega la URL de Producción cuando BNC te pase a vivo) y cambia el modo a **`BANK_API`**.
+3. Introduce las credenciales entregadas por BNC: `ClientGUID` (API Key), `MasterKey` (Client Secret), `RIF / C.I.` (`ClientID`), tu **Número de Cuenta BNC de 20 dígitos** y teléfono Pago Móvil, y guarda.
+4. Pulsa **Probar BNC (LogOn + Saldo)** para confirmar que `LogOn` emite tu `WorkingKey` diaria y lee tu saldo; luego pulsa **Probar validación Ref #849201**. Desde ese momento, cada Pago Móvil recibido en WhatsApp se valida en tiempo real contra BNC y descuenta el stock oficial automáticamente.

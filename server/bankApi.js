@@ -21,6 +21,7 @@
 
 const crypto = require("crypto");
 const fetch = require("node-fetch");
+const bncClient = require("./bncClient");
 
 const BANK_PROVIDERS = {
   MERCANTIL: {
@@ -122,7 +123,19 @@ async function verifyBankPayment(config, payment) {
     };
   }
 
-  // Modo 3: BANK_API (conexión real lista para Mercantil / BDV / Banesco / BNC)
+  // Modo 3: BANK_API — Integración oficial completa con BNC (AES-256-CBC UTF-16LE + WorkingKey + RWK)
+  if (providerKey === "BNC") {
+    return bncClient.verifyPaymentSmart(config, {
+      reference: cleanRef,
+      amountBs,
+      amountUsd,
+      payerPhone,
+      paymentDate,
+      originBank: (payment && payment.originBank) || "0191"
+    });
+  }
+
+  // Modo 3 (otros bancos): BANK_API genérico listo para Mercantil / BDV / Banesco / Bancamiga
   const baseUrl = String((config && config.api_base_url) || process.env.BANK_API_URL || "").trim().replace(/\/+$/, "");
   const apiKey = String((config && config.api_key) || process.env.BANK_API_KEY || "").trim();
   const clientSecret = String((config && config.client_secret) || "").trim();

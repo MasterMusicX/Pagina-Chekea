@@ -762,13 +762,25 @@
         const res = await apiRequest("/api/bank/config");
         const c = res.config;
         if (!c) return;
-        document.getElementById("uBankProvider").value = c.provider || "MERCANTIL";
+        document.getElementById("uBankProvider").value = c.provider || "BNC";
         document.getElementById("uBankMode").value = c.verificationMode || "MANUAL";
         document.getElementById("uBankUrl").value = c.apiBaseUrl || "";
-        document.getElementById("dashBankBadge").textContent = `${c.provider || "MERCANTIL"} · ${c.verificationMode || "MANUAL"}`;
+        if (document.getElementById("uBankAccount")) document.getElementById("uBankAccount").value = c.accountNumber || "";
+        if (document.getElementById("uBankRif")) document.getElementById("uBankRif").value = c.accountRif || "";
+        document.getElementById("dashBankBadge").textContent = `${c.provider || "BNC"} · ${c.verificationMode || "MANUAL"}`;
       } catch {
         // silencioso
       }
+    }
+
+    const uProviderSel = document.getElementById("uBankProvider");
+    if (uProviderSel) {
+      uProviderSel.addEventListener("change", () => {
+        const urlEl = document.getElementById("uBankUrl");
+        if (uProviderSel.value === "BNC" && urlEl && !urlEl.value.trim()) {
+          urlEl.value = "https://servicios.bncenlinea.com:16500";
+        }
+      });
     }
 
     const bankForm = document.getElementById("dashBankConfigForm");
@@ -784,6 +796,8 @@
               apiBaseUrl: document.getElementById("uBankUrl").value.trim(),
               apiKey: document.getElementById("uBankKey").value.trim(),
               clientSecret: document.getElementById("uBankSecret").value.trim(),
+              accountNumber: (document.getElementById("uBankAccount") && document.getElementById("uBankAccount").value.trim()) || "",
+              accountRif: (document.getElementById("uBankRif") && document.getElementById("uBankRif").value.trim()) || "",
               autoApprove: true
             })
           });
@@ -793,6 +807,21 @@
           toast("Configuración de API Bancaria guardada en Neon DB");
         } catch (err) {
           toast("Error guardando API Bancaria: " + err.message);
+        }
+      });
+    }
+
+    const testBncBtn = document.getElementById("dashTestBncBtn");
+    if (testBncBtn) {
+      testBncBtn.addEventListener("click", async () => {
+        const out = document.getElementById("dashBankTestOut");
+        out.hidden = false;
+        out.textContent = "Conectando con BNC (Auth/LogOn + Tasa BCV + Saldo)...";
+        try {
+          const res = await apiRequest("/api/bnc/test", { method: "POST", body: "{}" });
+          out.textContent = JSON.stringify(res, null, 2);
+        } catch (err) {
+          out.textContent = err.message;
         }
       });
     }

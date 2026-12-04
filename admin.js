@@ -347,12 +347,13 @@
 
   function hydrateBankForm(cfg) {
     if (!cfg) return;
-    document.getElementById("admBankProvider").value = cfg.provider || "MERCANTIL";
+    document.getElementById("admBankProvider").value = cfg.provider || "BNC";
     document.getElementById("admBankMode").value = cfg.verificationMode || "MANUAL";
     document.getElementById("admBankUrl").value = cfg.apiBaseUrl || "";
+    if (document.getElementById("admBankAccount")) document.getElementById("admBankAccount").value = cfg.accountNumber || "";
     document.getElementById("admBankPhone").value = cfg.accountPhone || "0424-6003606";
     document.getElementById("admBankRif").value = cfg.accountRif || "V-31.091.406";
-    document.getElementById("admBankModePill").textContent = `${cfg.provider || "MERCANTIL"} · ${cfg.verificationMode || "MANUAL"}`;
+    document.getElementById("admBankModePill").textContent = `${cfg.provider || "BNC"} · ${cfg.verificationMode || "MANUAL"}`;
   }
 
   async function loadOverview() {
@@ -478,6 +479,16 @@
       }
     });
 
+    const admProviderSel = document.getElementById("admBankProvider");
+    if (admProviderSel) {
+      admProviderSel.addEventListener("change", () => {
+        const urlEl = document.getElementById("admBankUrl");
+        if (admProviderSel.value === "BNC" && urlEl && !urlEl.value.trim()) {
+          urlEl.value = "https://servicios.bncenlinea.com:16500";
+        }
+      });
+    }
+
     // Guardar configuración bancaria global
     document.getElementById("adminBankForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -490,6 +501,7 @@
             apiBaseUrl: document.getElementById("admBankUrl").value.trim(),
             apiKey: document.getElementById("admBankKey").value.trim(),
             clientSecret: document.getElementById("admBankSecret").value.trim(),
+            accountNumber: (document.getElementById("admBankAccount") && document.getElementById("admBankAccount").value.trim()) || "",
             accountPhone: document.getElementById("admBankPhone").value.trim(),
             accountRif: document.getElementById("admBankRif").value.trim(),
             autoApprove: true
@@ -503,6 +515,21 @@
         toast("Error guardando banco: " + err.message);
       }
     });
+
+    const admTestBncBtn = document.getElementById("adminTestBncBtn");
+    if (admTestBncBtn) {
+      admTestBncBtn.addEventListener("click", async () => {
+        const out = document.getElementById("adminBankTestOut");
+        out.hidden = false;
+        out.textContent = "Conectando con BNC (welcome/home + Auth/LogOn + Tasa BCV + Saldo)...";
+        try {
+          const res = await api("/api/bnc/test", { method: "POST", body: "{}" });
+          out.textContent = JSON.stringify(res, null, 2);
+        } catch (err) {
+          out.textContent = err.message;
+        }
+      });
+    }
 
     document.getElementById("adminTestBankBtn").addEventListener("click", async () => {
       const out = document.getElementById("adminBankTestOut");

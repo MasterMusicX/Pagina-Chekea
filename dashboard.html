@@ -379,25 +379,37 @@
               </div>
 
               <div class="field-light">
-                <label for="uBankUrl">URL Endpoint del Banco (cuando tengas acceso)</label>
-                <input type="url" id="uBankUrl" placeholder="https://api.banco.com/v1/pagomovil/verify" />
+                <label for="uBankUrl">URL Base API del Banco (BNC: https://servicios.bncenlinea.com:16500)</label>
+                <input type="url" id="uBankUrl" placeholder="https://servicios.bncenlinea.com:16500" />
               </div>
 
               <div class="form-row-2">
                 <div class="field-light">
-                  <label for="uBankKey">API Key / Client ID</label>
-                  <input type="password" id="uBankKey" placeholder="Opcional hasta recibir credenciales" />
+                  <label for="uBankKey">ClientGUID / API Key</label>
+                  <input type="password" id="uBankKey" placeholder="ClientGUID de BNC (dejar vacío para conservar)" />
                 </div>
                 <div class="field-light">
-                  <label for="uBankSecret">Client Secret (HMAC)</label>
-                  <input type="password" id="uBankSecret" placeholder="Opcional" />
+                  <label for="uBankSecret">MasterKey / Client Secret</label>
+                  <input type="password" id="uBankSecret" placeholder="MasterKey de BNC (AES-256-CBC)" />
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="field-light">
+                  <label for="uBankAccount">Número de Cuenta BNC (20 dígitos)</label>
+                  <input type="text" id="uBankAccount" placeholder="01910001482101010049" maxlength="24" />
+                </div>
+                <div class="field-light">
+                  <label for="uBankRif">RIF / C.I. Titular (ClientID BNC)</label>
+                  <input type="text" id="uBankRif" placeholder="J000121532 o V31091406" />
                 </div>
               </div>
 
               <div class="form-row-2">
                 <button type="submit" class="btn btn--primary btn--full">Guardar API Bancaria</button>
-                <button type="button" class="btn btn--secondary btn--full" id="dashTestBankBtn">Probar validación Ref #849201</button>
+                <button type="button" class="btn btn--secondary btn--full" id="dashTestBncBtn">Probar BNC (LogOn + Saldo)</button>
               </div>
+              <button type="button" class="btn btn--ghost-dark btn--full btn--xs" id="dashTestBankBtn">Simular validación Ref #849201</button>
               <div class="api-test-output api-test-output--light" id="dashBankTestOut" hidden></div>
             </form>
           </div>
